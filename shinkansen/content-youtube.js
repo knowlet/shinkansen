@@ -454,7 +454,7 @@
   }
 
   // 每次開始或停止翻譯都換一個 session。進行中的請求只持有自己那份
-  // in-flight / 視窗鎖；停止、換片或新的一輪開始後，舊回呼不能改字幕、不能畫錯誤，
+  // attempt 與視窗鎖；停止、換片或新的一輪開始後，舊回呼不能改字幕、不能畫錯誤，
   // 也不能把新一輪的視窗鎖放掉。
   let translationSessionSeq = 0;
   let activeTranslationSession = null;
@@ -472,10 +472,12 @@
     const session = {
       id: translationSessionSeq,
       retired: false,
-      inFlight: new Map(),
+      // unitId -> { engine, model, promise, resolve, outcome }
+      // outcome 在這次請求落地前是 null。等這筆的視窗拿的是這個 promise，
+      // 不是請求結束後再去翻一張已經清掉的表。
+      attempts: new Map(),
       translatingWindows: new Set(),
       completedUnits: new Set(),
-      failedUnits: new Map(),
     };
     activeTranslationSession = session;
     SK.YT.translatingWindows = session.translatingWindows;
@@ -492,67 +494,65 @@
     return unit.keys.join('\n');
   }
 
-  function retainUnits(session, units) {
-    for (const unit of units) {
-      const id = unitId(unit);
-      let entry = session.inFlight.get(id);
-      if (!entry) {
-        let resolve;
-        const settled = new Promise(resolveSettled => { resolve = resolveSettled; });
-        entry = { count: 0, settled, resolve };
-        session.inFlight.set(id, entry);
-      }
-      entry.count += 1;
-    }
+  function engineOf(config) {
+    return config?.engine === 'google' ? 'google' : 'gemini';
   }
 
-  function releaseUnits(session, units) {
-    for (const unit of units) {
-      const entry = session.inFlight.get(unitId(unit));
-      if (!entry) continue;
-      entry.count -= 1;
-      if (entry.count <= 0) {
-        session.inFlight.delete(unitId(unit));
-        entry.resolve();
-      }
-    }
+  function subtitleMessageType(engine) {
+    return engine === 'google'
+      ? 'TRANSLATE_SUBTITLE_BATCH_GOOGLE'
+      : 'TRANSLATE_SUBTITLE_BATCH';
+  }
+
+  // 一次送翻是一筆 attempt。別的視窗等的是這筆 promise 和它的 outcome，
+  // 請求結束後不會變成「沒送過」再被排進下一波。重試會另開一筆，錯誤跟那筆走。
+  function openAttempt(session, unit, engine) {
+    const id = unitId(unit);
+    const existing = session.attempts.get(id);
+    if (existing && !existing.outcome) return existing;
+    let resolve;
+    const promise = new Promise(resolveSettled => { resolve = resolveSettled; });
+    const attempt = { id, engine, model: null, promise, resolve, outcome: null };
+    session.attempts.set(id, attempt);
+    return attempt;
+  }
+
+  function settleAttempt(attempt, outcome) {
+    if (!attempt || attempt.outcome) return;
+    attempt.outcome = outcome;
+    attempt.resolve(outcome);
   }
 
   function unitComplete(session, unit) {
     return session.completedUnits.has(unitId(unit));
   }
 
-  function identicalInFlight(session, unit) {
-    const entry = session.inFlight.get(unitId(unit));
-    return !!entry && entry.count > 0;
+  function pendingAttempt(session, unit) {
+    const attempt = session.attempts.get(unitId(unit));
+    return attempt && !attempt.outcome ? attempt : null;
   }
 
-  // 完全相同的單位才算做過或在飛。只共用其中一行的另一組要等那次請求落地再送。
-  function unitEligible(session, unit) {
-    return !unitComplete(session, unit) && !identicalInFlight(session, unit);
-  }
-
-  function overlapsDistinctInFlight(session, unit) {
+  function overlapsDistinctPending(session, unit) {
     const id = unitId(unit);
-    for (const [otherId, entry] of session.inFlight) {
-      if (!entry || entry.count <= 0 || otherId === id) continue;
+    for (const [otherId, attempt] of session.attempts) {
+      if (!attempt || attempt.outcome || otherId === id) continue;
       const otherKeys = otherId.split('\n');
       if (unit.keys.some(key => otherKeys.includes(key))) return true;
     }
     return false;
   }
 
-  function overlapSettledPromises(session, units) {
+  function overlapPromises(session, units) {
     const promises = [];
     const seen = new Set();
     for (const unit of units) {
       const id = unitId(unit);
-      for (const [otherId, entry] of session.inFlight) {
-        if (!entry || entry.count <= 0 || otherId === id || seen.has(otherId)) continue;
+      for (const [otherId, attempt] of session.attempts) {
+        if (!attempt || attempt.outcome || otherId === id || seen.has(otherId)) continue;
         const otherKeys = otherId.split('\n');
         if (unit.keys.some(key => otherKeys.includes(key))) {
           seen.add(otherId);
-          promises.push(entry.settled);
+          promises.push(attempt.promise);
         }
       }
     }
@@ -566,13 +566,13 @@
     const claimed = new Set();
     for (const unit of units) {
       if (unitComplete(session, unit)) continue;
-      // 完全相同的單位已經在飛：這個視窗要等那次結果，不能把它丟掉，也不能再送一次。
-      if (identicalInFlight(session, unit)) {
-        waiting.push(unit);
+      const attempt = pendingAttempt(session, unit);
+      if (attempt) {
+        waiting.push({ unit, attempt });
         continue;
       }
       const overlapsWave = unit.keys.some(key => claimed.has(key));
-      if (overlapsWave || overlapsDistinctInFlight(session, unit)) deferred.push(unit);
+      if (overlapsWave || overlapsDistinctPending(session, unit)) deferred.push(unit);
       else {
         ready.push(unit);
         for (const key of unit.keys) claimed.add(key);
@@ -581,49 +581,74 @@
     return { ready, deferred, waiting };
   }
 
-  function inFlightSettledPromises(session, units) {
-    const promises = [];
-    const seen = new Set();
-    for (const unit of units) {
-      const id = unitId(unit);
-      if (seen.has(id)) continue;
-      seen.add(id);
-      const entry = session.inFlight.get(id);
-      if (entry && entry.count > 0) promises.push(entry.settled);
-    }
-    return promises;
-  }
-
-  function noteUnitFailure(session, units, message) {
-    const text = message || '翻譯失敗';
-    for (const unit of units) {
-      const id = unitId(unit);
-      if (!session.failedUnits.has(id)) session.failedUnits.set(id, text);
-    }
-  }
-
-  function sharedFailure(session, units) {
-    for (const unit of units) {
-      if (unitComplete(session, unit) || identicalInFlight(session, unit)) continue;
-      const message = session.failedUnits.get(unitId(unit));
-      if (message) return message;
+  function attemptFailure(attempts) {
+    for (const attempt of attempts) {
+      if (attempt?.outcome && attempt.outcome.ok === false) {
+        return attempt.outcome.error || '翻譯失敗';
+      }
     }
     return null;
   }
 
-  function storeUnitTranslation(session, unit, rawTrans) {
+  function storeUnitTranslation(session, unit, rawTrans, attempt) {
     if (!sessionIsCurrent(session)) return;
+    // 這筆不是目前的字幕引擎時，不寫進字幕模型，也不當成這個單位已經翻完。
+    if (attempt && attempt.engine !== engineOf(SK.YT.config)) return;
     const YT = SK.YT;
     if (unit.keys.length <= 1) {
       YT.captionMap.set(unit.keys[0], rawTrans);
     } else {
-      // 多行合併顯示放在 groupDisplays。第二行以後的空白不能寫進 captionMap，
-      // 否則之後單獨出現的同一行會被當成已經翻完。
+      // 多行合併顯示放在 groupDisplays，依行的位置對應。第二行以後的空白不能寫進 captionMap。
       const merged = rawTrans.replace(/\\n/g, ' ').replace(/\n/g, ' ').trim();
       const lines = unit.keys.map((_, index) => (index === 0 ? merged : ''));
       YT.groupDisplays.set(unitId(unit), { keys: unit.keys.slice(), lines });
     }
     session.completedUnits.add(unitId(unit));
+  }
+
+  function sendSubtitleBatch(session, units, config, usageContext) {
+    const engine = engineOf(config);
+    const still = [];
+    const attempts = [];
+    for (const unit of units) {
+      if (unitComplete(session, unit) || pendingAttempt(session, unit)) continue;
+      still.push(unit);
+      attempts.push(openAttempt(session, unit, engine));
+    }
+    if (!still.length) return Promise.resolve(null);
+    const context = usageContext || captureUsageContext(config);
+    return Promise.resolve()
+      .then(() => browser.runtime.sendMessage({
+        type: subtitleMessageType(engine),
+        payload: { texts: still.map(unit => unit.text), glossary: null },
+      }))
+      .then(res => {
+        if (!res?.ok) throw new Error(res?.error || '翻譯失敗');
+        const model = res.model || res.usage?.model || null;
+        for (const attempt of attempts) attempt.model = model;
+        _logWindowUsage(still.length, res.usage, {
+          ...context,
+          model: model || context.model,
+        });
+        if (sessionIsCurrent(session)) {
+          for (let i = 0; i < still.length; i++) {
+            storeUnitTranslation(session, still[i], res.result[i] || still[i].text, attempts[i]);
+          }
+        }
+        for (const attempt of attempts) settleAttempt(attempt, { ok: true });
+        if (sessionIsCurrent(session)) {
+          try { repaintCaptions(); }
+          catch (paintErr) {
+            SK.sendLog('warn', 'youtube', 'repaint failed', { error: paintErr?.message || String(paintErr) });
+          }
+        }
+        return res;
+      })
+      .catch(err => {
+        const message = err?.message || String(err);
+        for (const attempt of attempts) settleAttempt(attempt, { ok: false, error: message });
+        throw err;
+      });
   }
 
   // ─── 時間視窗翻譯 ──────────────────────────────────────────
@@ -661,62 +686,34 @@
 
     const _t0 = Date.now();
     const _batchApiMs = new Array(batches.length).fill(0);
-    const _subtitleMsgType = (config.engine === 'google')
-      ? 'TRANSLATE_SUBTITLE_BATCH_GOOGLE'
-      : 'TRANSLATE_SUBTITLE_BATCH';
-    // 停用或換片後，callback 仍要把這次成功的用量記到當初那支影片。
     const usageContext = captureUsageContext(config);
 
-    // 送出前再看一次：等設定或其他視窗的期間，相同單位可能已經在飛或翻完。
     const _runBatch = (batchUnits, b) => {
       if (!sessionIsCurrent(session) || !YT.active) return Promise.resolve();
       const still = [];
       for (const unit of batchUnits) {
         if (unitComplete(session, unit)) continue;
-        if (identicalInFlight(session, unit) || overlapsDistinctInFlight(session, unit)) {
+        if (pendingAttempt(session, unit) || overlapsDistinctPending(session, unit)) {
           skipped.push(unit);
           continue;
         }
         still.push(unit);
       }
       if (!still.length) return Promise.resolve();
-      retainUnits(session, still);
-      return Promise.resolve()
-        .then(() => browser.runtime.sendMessage({
-          type: _subtitleMsgType,
-          payload: { texts: still.map(u => u.text), glossary: null },
-        }))
-        .then(res => {
+      return sendSubtitleBatch(session, still, config, usageContext)
+        .then(() => {
           const elapsed = Date.now() - _t0;
           _batchApiMs[b] = elapsed;
-          if (!res?.ok) throw new Error(res?.error || '翻譯失敗');
-          _logWindowUsage(still.length, res.usage, usageContext);
-          // 用量已經記在送出時的影片上。字幕跟錯誤只留給還活著的這一輪。
-          if (!sessionIsCurrent(session)) return;
-          for (const unit of still) session.failedUnits.delete(unitId(unit));
-          for (let j = 0; j < still.length; j++) {
-            storeUnitTranslation(session, still[j], res.result[j] || still[j].text);
-          }
-          const domSegs = document.querySelectorAll('.ytp-caption-segment');
-          domSegs.forEach(replaceSegmentEl);
           SK.sendLog('info', 'youtube', 'batch done', {
             batchIdx: b,
             batchSize: still.length,
             elapsedMs: elapsed,
             sessionOffsetMs: Date.now() - YT.sessionStartTime,
-            domSegmentCount: domSegs.length,
             captionMapSize: YT.captionMap.size,
           });
-        })
-        .catch(err => {
-          noteUnitFailure(session, still, err?.message || String(err));
-          throw err;
-        })
-        .finally(() => releaseUnits(session, still));
+        });
     };
 
-    // batch 0 先送（暖熱 cache），再並行送 batch 1+。
-    // 平行批次用 allSettled：其中一批失敗時，其他批還在飛也不能放掉視窗鎖。
     await _runBatch(batches[0], 0);
     if (!sessionIsCurrent(session) || !YT.active) return { skipped, aborted: true };
     YT.lastApiMs = _batchApiMs[0];
@@ -737,30 +734,46 @@
     while (pending.length && sessionIsCurrent(session) && SK.YT.active) {
       const { ready, deferred, waiting } = partitionWave(session, pending);
       if (ready.length) {
+        // 分割當下就抓住已在飛的那筆。這波自己的單位送完後，先採用那筆的結果，
+        // 不能等它結束後再把同一個單位排進下一波。
+        const held = waiting.map(item => item.attempt);
         const wave = await dispatchWave(session, ready, windowStartMs, config);
         if (wave.aborted || !sessionIsCurrent(session) || !SK.YT.active) return;
-        pending = deferred.concat(waiting, wave.skipped);
+        const failure = attemptFailure(held);
+        if (failure) throw new Error(failure);
+        pending = deferred.concat(
+          waiting.map(item => item.unit).filter(unit => !unitComplete(session, unit)),
+          wave.skipped,
+        );
         continue;
       }
-      const blocked = deferred.concat(waiting);
+      const waitingUnits = waiting.map(item => item.unit);
+      const blocked = deferred.concat(waitingUnits);
       if (!blocked.length) return;
       const waits = [
-        ...overlapSettledPromises(session, deferred),
-        ...inFlightSettledPromises(session, waiting),
+        ...overlapPromises(session, deferred),
+        ...waiting.map(item => item.attempt.promise),
       ];
       if (!waits.length) {
-        const failure = sharedFailure(session, waiting);
+        const failure = attemptFailure(waiting.map(item => item.attempt));
         if (failure) throw new Error(failure);
+        const retry = deferred.filter(unit => (
+          !unitComplete(session, unit) && !overlapsDistinctPending(session, unit)
+        ));
+        if (retry.length) {
+          pending = retry;
+          continue;
+        }
         return;
       }
       await Promise.all(waits);
       if (!sessionIsCurrent(session) || !SK.YT.active) return;
-      // 共享的那次請求失敗時，這個視窗自己顯示錯誤，不再送一次。
-      const failure = sharedFailure(session, waiting);
+      const failure = attemptFailure(waiting.map(item => item.attempt));
       if (failure) throw new Error(failure);
       pending = blocked.filter(unit => !unitComplete(session, unit));
     }
   }
+
 
   async function translateWindowFrom(windowStartMs) {
     const YT = SK.YT;
@@ -999,86 +1012,48 @@
     }
   }
 
-  function captionLineKey(el) {
+  function rememberSource(el) {
     const live = el.textContent.trim();
-    const shown = el.dataset.skShown;
-    if (live && live !== shown && !RE_CJK.test(live)) el.dataset.skOrig = normText(live);
-    return el.dataset.skOrig || '';
+    if (!live || live === el.dataset.skShown) return;
+    if (RE_CJK.test(live)) return;
+    el.dataset.skOrig = normText(live);
   }
 
-  // 多行群組整組都在畫面上時，用 groupDisplays（含第二行的空白）。
-  // 畫面上只有單獨一行時，不用群組譯文去蓋它；等這一行自己的翻譯。
-  function lookupCaption(el) {
-    const key = captionLineKey(el);
-    if (!key) return undefined;
-    const root = el.closest('.caption-window') || el.parentElement;
-    const nodes = root ? [...root.querySelectorAll('.ytp-caption-segment')] : [el];
-    const visible = nodes.map(captionLineKey).filter(Boolean);
+  // 一個字幕窗的每一行用它記住的原文 key，依 DOM 順序對到翻譯槽。
+  // 相同文字的兩行不會都吃到第 0 槽。窗裡的行數變了就整窗重畫。
+  function translationsFor(keys) {
+    const assigned = keys.map(key => (
+      key && SK.YT.captionMap.has(key) ? SK.YT.captionMap.get(key) : undefined
+    ));
     const displays = SK.YT.groupDisplays;
-    if (displays && displays.size > 0 && visible.length > 1) {
-      const exact = displays.get(visible.join('\n'));
-      if (exact) {
-        const idx = exact.keys.indexOf(key);
-        if (idx >= 0) return exact.lines[idx];
-      }
-      for (const group of displays.values()) {
-        if (!group.keys || group.keys.length < 2) continue;
-        const idx = group.keys.indexOf(key);
-        if (idx < 0) continue;
-        if (group.keys.every(lineKey => visible.includes(lineKey))) return group.lines[idx];
+    if (!displays || displays.size === 0 || keys.length < 2) return assigned;
+    const exact = displays.get(keys.join('\n'));
+    if (exact && exact.lines.length === keys.length) return exact.lines.slice();
+    for (const group of displays.values()) {
+      if (!group.keys || group.keys.length < 2 || group.keys.length > keys.length) continue;
+      for (let start = 0; start <= keys.length - group.keys.length; start++) {
+        let matches = true;
+        for (let i = 0; i < group.keys.length; i++) {
+          if (keys[start + i] !== group.keys[i]) { matches = false; break; }
+        }
+        if (!matches) continue;
+        const next = assigned.slice();
+        for (let i = 0; i < group.lines.length; i++) next[start + i] = group.lines[i];
+        return next;
       }
     }
-    if (SK.YT.captionMap.has(key)) return SK.YT.captionMap.get(key);
-    return undefined;
+    return assigned;
   }
 
-  function replaceSegmentEl(el) {
-    if (!SK.YT.active) return;
-    const original = el.textContent.trim();
-    if (!original) return;
-    // 已含中日韓字元 → 這是我們設置的譯文被 characterData mutation 觸發回呼，直接跳過
-    if (RE_CJK.test(original)) return;
-    const key = normText(original);
-    el.dataset.skOrig = key;
-
-    // 快取命中 → 瞬間替換
-    const cached = lookupCaption(el);
-    if (cached !== undefined) {
-      if (el.textContent !== cached) {
-        // v1.2.51: 第一次 cache hit = 使用者第一次「看到」翻譯字幕的時刻
-        const YT = SK.YT;
-        if (cached && !YT._firstCacheHitLogged) {
-          YT._firstCacheHitLogged = true;
-          SK.sendLog('info', 'youtube', '🎯 first translated subtitle visible', {
-            sessionOffsetMs: Date.now() - YT.sessionStartTime,  // 距 session 啟動幾 ms
-            videoNowMs: Math.round((YT.videoEl?.currentTime || 0) * 1000),
-            captionMapSize: YT.captionMap.size,
-            key: key.slice(0, 40),
-          });
-        }
-        // v1.2.58: 每次中文字幕出現都呼叫 hideCaptionStatus（冪等，無提示時直接 return）
-        // 修正：seek 後 _firstCacheHitLogged 已為 true，但 showCaptionStatus 可能已再次顯示，
-        // 只靠 !_firstCacheHitLogged gate 會導致新顯示的提示永遠不被移除。
-        if (cached) hideCaptionStatus();
-        el.dataset.skShown = cached;
-        el.textContent = cached;
-        // 同步展開字幕框（不用 rAF——新版 expandCaptionLine 純設 style，不需量測 layout；
-        // 若用 rAF，瀏覽器會先 paint 出「中文 + 舊 315px 容器」再展開，造成一幀閃爍）
-        if (cached) expandCaptionLine(el);
-      }
-      return;
-    }
-
-    // 快取未命中（尚未翻譯到的視窗）→ on-the-fly 備案
-    // v1.2.49: onTheFly 關閉時不送 API，等預翻完成自然命中快取即可
-    if (!SK.YT.config?.onTheFly) return;
-
-    // v1.2.40: 計入 debug 面板的 on-the-fly 累計（每個 key 只算一次，避免同一字幕重複計）
+  function queueOnTheFly(el, key) {
+    if (!key || !SK.YT.config?.onTheFly) return;
+    const live = el.textContent.trim();
+    if (!live || RE_CJK.test(live)) return;
     if (!_debugMissedKeys.has(key)) SK.YT.onTheFlyTotal++;
     if (SK.YT.config?.debugToast && !_debugMissedKeys.has(key)) {
       _debugMissedKeys.add(key);
       SK.sendLog('warn', 'youtube-debug', 'captionMap miss → on-the-fly', {
-        domText: original,
+        domText: live,
         normKey: key,
         captionMapSize: SK.YT.captionMap.size,
         rawSegCount: SK.YT.rawSegments.length,
@@ -1090,47 +1065,91 @@
     SK.YT.batchTimer = setTimeout(flushOnTheFly, 300);
   }
 
+  function applyCaptionLine(el, translated, key) {
+    if (translated === undefined) {
+      queueOnTheFly(el, key);
+      return;
+    }
+    if (el.textContent === translated) return;
+    const YT = SK.YT;
+    if (translated && !YT._firstCacheHitLogged) {
+      YT._firstCacheHitLogged = true;
+      SK.sendLog('info', 'youtube', '🎯 first translated subtitle visible', {
+        sessionOffsetMs: Date.now() - YT.sessionStartTime,
+        videoNowMs: Math.round((YT.videoEl?.currentTime || 0) * 1000),
+        captionMapSize: YT.captionMap.size,
+        key: (key || '').slice(0, 40),
+      });
+    }
+    if (translated) hideCaptionStatus();
+    el.dataset.skShown = translated;
+    el.textContent = translated;
+    if (translated) expandCaptionLine(el);
+  }
+
+  function paintNodes(nodes) {
+    if (!nodes.length || !SK.YT.active) return;
+    for (const el of nodes) rememberSource(el);
+    const keys = nodes.map(el => el.dataset.skOrig || '');
+    const lines = translationsFor(keys);
+    nodes.forEach((el, index) => applyCaptionLine(el, lines[index], keys[index]));
+  }
+
+  function renderCaptionTree(node) {
+    if (!node || !SK.YT.active) return;
+    const windows = node.classList?.contains('caption-window')
+      ? [node]
+      : [...(node.querySelectorAll?.('.caption-window') || [])];
+    if (windows.length) {
+      for (const captionWindow of windows) {
+        paintNodes([...captionWindow.querySelectorAll('.ytp-caption-segment')]);
+      }
+      return;
+    }
+    const nodes = node.classList?.contains('ytp-caption-segment')
+      ? [node]
+      : [...(node.querySelectorAll?.('.ytp-caption-segment') || [])];
+    paintNodes(nodes);
+  }
+
+  function repaintCaptions() {
+    const root = document.querySelector('.ytp-caption-window-container')
+      || document.querySelector('#movie_player')
+      || document.body;
+    renderCaptionTree(root);
+  }
+
+  function captionMutationRoot(node) {
+    if (!node) return null;
+    const el = node.nodeType === 1 ? node : node.parentElement;
+    if (!el?.closest) return el || null;
+    return el.closest('.caption-window')
+      || el.closest('.ytp-caption-window-container')
+      || el;
+  }
+
   async function flushOnTheFly() {
     const YT = SK.YT;
     if (YT.pendingQueue.size === 0 || YT.flushing) return;
     YT.flushing = true;
 
     const session = activeTranslationSession;
-    const usageContext = captureUsageContext(YT.config);
+    const config = YT.config;
+    const usageContext = captureUsageContext(config);
     const queue = new Map(YT.pendingQueue);
     YT.pendingQueue.clear();
-    const texts = Array.from(queue.keys());
+    const units = [...queue.keys()].map(key => ({ text: key, keys: [key] }));
 
-    if (YT.config?.debugToast) {
+    if (config?.debugToast) {
       SK.sendLog('info', 'youtube-debug', 'flushOnTheFly batch', {
-        count: texts.length,
-        texts,
+        count: units.length,
+        texts: units.map(unit => unit.text),
       });
     }
 
     try {
-      const res = await browser.runtime.sendMessage({
-        type: 'TRANSLATE_SUBTITLE_BATCH',
-        payload: { texts, glossary: null },
-      });
-      if (!res?.ok) throw new Error(res?.error || '翻譯失敗');
-      // v1.2.39: 累積並記錄 on-the-fly 批次用量。換片後仍記到送出時的那支影片。
-      _logWindowUsage(texts.length, res.usage, usageContext);
-      // 成功的 on-the-fly 是一個獨立單位。時間軸字幕稍後到來時，同一行不能再送一次。
-      if (sessionIsCurrent(session)) {
-        for (let i = 0; i < texts.length; i++) {
-          const key = texts[i];
-          const trans = res.result[i] || texts[i];
-          YT.captionMap.set(key, trans);
-          session.completedUnits.add(key);
-          session.failedUnits.delete(key);
-          for (const el of (queue.get(key) || [])) {
-            if (document.contains(el) && normText(el.textContent) === key) {
-              el.textContent = trans;
-            }
-          }
-        }
-      }
+      // 跟時間軸同一條送翻路徑，引擎用目前的字幕設定，而不是固定 Gemini。
+      await sendSubtitleBatch(session, units, config, usageContext);
     } catch (err) {
       SK.sendLog('warn', 'youtube', 'on-the-fly flush error', { error: err.message });
     }
@@ -1143,26 +1162,21 @@
     const YT = SK.YT;
     if (YT.observer) { YT.observer.disconnect(); YT.observer = null; }
 
-    // 先替換現有字幕
-    document.querySelectorAll('.ytp-caption-segment').forEach(replaceSegmentEl);
+    repaintCaptions();
 
     YT.observer = new MutationObserver((mutations) => {
-      for (const m of mutations) {
-        for (const node of m.addedNodes) {
-          if (node.nodeType !== Node.ELEMENT_NODE) continue;
-          if (node.classList.contains('ytp-caption-segment')) {
-            replaceSegmentEl(node);
-          } else {
-            node.querySelectorAll?.('.ytp-caption-segment').forEach(replaceSegmentEl);
-          }
+      const roots = new Set();
+      for (const mutation of mutations) {
+        for (const node of mutation.addedNodes) {
+          const root = captionMutationRoot(node);
+          if (root) roots.add(root);
         }
-        if (m.type === 'characterData') {
-          const parent = m.target.parentElement;
-          if (parent?.classList?.contains('ytp-caption-segment')) {
-            replaceSegmentEl(parent);
-          }
+        if (mutation.type === 'characterData') {
+          const root = captionMutationRoot(mutation.target.parentElement);
+          if (root) roots.add(root);
         }
       }
+      for (const root of roots) renderCaptionTree(root);
     });
 
     const root =
@@ -1177,6 +1191,7 @@
     });
     _debugUpdate(`Observer 已啟動（root: ${root.className?.slice(0,30) || root.tagName}）`);
   }
+
 
   // ─── v1.2.39: 用量累積與紀錄 ──────────────────────────────
   // 每次 TRANSLATE_SUBTITLE_BATCH 回傳後，累積到 YT.sessionUsage；
@@ -1311,7 +1326,7 @@
       const windowSizeMs = (config.windowSizeS || 30) * 1000;
       const windowStartMs = Math.floor(currentMs / windowSizeMs) * windowSizeMs;
       await translateWindowFrom(windowStartMs);
-      // hideCaptionStatus 由第一條中文字幕出現時觸發（replaceSegmentEl 內呼叫）
+      // hideCaptionStatus 由第一條中文字幕出現時觸發（整窗重畫時呼叫）
     } else {
       // 尚未攔截到字幕：CC 可能還沒開，或播放器尚未發出 XHR
       // → shinkansen-yt-captions 事件的 handler 會在字幕到來時接手翻譯
