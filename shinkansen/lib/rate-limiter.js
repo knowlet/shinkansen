@@ -79,7 +79,7 @@ export class RateLimiter {
       await this.rpdLoadingPromise;
       return;
     }
-    this.rpdLoadingPromise = (async () => {
+    const loading = (async () => {
       const nowKey = getPacificDateKey();
       const storageKey = RPD_KEY_PREFIX + nowKey;
       const result = await browser.storage.local.get(storageKey);
@@ -96,8 +96,14 @@ export class RateLimiter {
         await browser.storage.local.remove(staleKeys);
       }
     })();
-    await this.rpdLoadingPromise;
-    this.rpdLoadingPromise = null;
+    this.rpdLoadingPromise = loading;
+    try {
+      await loading;
+    } finally {
+      // 讀取失敗也要清掉共用 Promise，讓後續 acquire 能重新載入。
+      // CLEAR_RPD 可能已把指標換成新的讀取，只能清掉自己這次的 Promise。
+      if (this.rpdLoadingPromise === loading) this.rpdLoadingPromise = null;
+    }
   }
 
   async persistRpd() {
