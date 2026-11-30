@@ -1,0 +1,594 @@
+// Session, unit identity, and the settings race for YouTube subtitle windows.
+//
+// A request still in flight after stop or SPA navigation must not suppress the
+// next video's caption or draw the old error onto it. Completion follows the
+// whole translation unit, so a multiline placeholder does not finish a later
+// standalone line, and a different group that only shares a line is sent after
+// the pending request settles. A seek during the settings read must not enter
+// the same window twice. A displayed failure is cleared once playback leaves
+// its window.
+import { test, expect } from '@playwright/test';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { JSDOM } from 'jsdom';
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
+
+function browserMock(sendMessage, storageGet) {
+  return {
+    runtime: {
+      sendMessage,
+      getManifest: () => ({ version: 'test' }),
+      onMessage: { addListener() {} },
+    },
+    storage: {
+      sync: {
+        get: storageGet || (async () => ({})),
+        set: async () => {},
+        remove: async () => {},
+      },
+      local: {
+        get: async () => ({}),
+        set: async () => {},
+        remove: async () => {},
+      },
+      onChanged: { addListener() {} },
+    },
+  };
+}
+
+function usage() {
+  return {
+    inputTokens: 1,
+    outputTokens: 1,
+    cachedTokens: 0,
+    billedInputTokens: 1,
+    billedCostUSD: 0,
+    cacheHits: 0,
+  };
+}
+
+function deferred() {
+  let resolve;
+  const promise = new Promise(res => { resolve = res; });
+  return { promise, resolve };
+}
+
+async function drain() {
+  for (let i = 0; i < 30; i += 1) await Promise.resolve();
+}
+
+function loadYouTube(win) {
+  win.eval(fs.readFileSync(path.join(root, 'shinkansen/content-ns.js'), 'utf8'));
+  win.eval(fs.readFileSync(path.join(root, 'shinkansen/content-youtube.js'), 'utf8'));
+}
+
+function domWith(html, videoId) {
+  return new JSDOM(
+    `<!DOCTYPE html><html><body>${html}</body></html>`,
+    {
+      url: `https://www.youtube.com/watch?v=${videoId}`,
+      runScripts: 'dangerously',
+      pretendToBeVisual: true,
+    },
+  );
+}
+
+async function welcomeAcrossNavigation(settleOld, afterOld) {
+  const calls = [];
+  const dom = domWith(
+    `<div class="ytp-caption-window-container">
+       <span class="ytp-caption-segment">Welcome</span>
+     </div>
+     <video></video>`,
+    'firstvideo',
+  );
+  const win = dom.window;
+  const pageBrowser = browserMock(async (msg) => {
+    if (msg?.type !== 'TRANSLATE_SUBTITLE_BATCH') return { ok: true };
+    const texts = [...(msg.payload?.texts || [])];
+    const gate = deferred();
+    const call = { texts, gate, settled: false };
+    calls.push(call);
+    const outcome = await gate.promise;
+    call.settled = true;
+    if (!outcome.ok) return { ok: false, error: outcome.error };
+    return { ok: true, result: outcome.result, usage: usage() };
+  });
+  win.chrome = pageBrowser;
+  win.browser = pageBrowser;
+
+  try {
+    loadYouTube(win);
+    win.__SK.YT.rawSegments = [{
+      startMs: 1000,
+      endMs: 3000,
+      text: 'Welcome',
+      normText: 'welcome',
+      groupId: null,
+    }];
+    const video = win.document.querySelector('video');
+    video.currentTime = 0;
+
+    const first = win.__SK.translateYouTubeSubtitles();
+    await expect.poll(() => calls.length).toBe(1);
+    expect(calls[0].texts).toEqual(['Welcome']);
+
+    win.history.pushState({}, '', '/watch?v=secondvideo');
+    win.dispatchEvent(new win.CustomEvent('yt-navigate-finish'));
+    await expect.poll(() => win.__SK.YT.active).toBe(false);
+    expect(calls).toHaveLength(1);
+    await expect.poll(() => win.__SK.YT.active).toBe(true);
+
+    win.dispatchEvent(new win.CustomEvent('shinkansen-yt-captions', {
+      detail: {
+        url: 'https://www.youtube.com/api/timedtext?v=secondvideo',
+        responseText: JSON.stringify({
+          events: [{ tStartMs: 1000, segs: [{ utf8: 'Welcome' }] }],
+        }),
+      },
+    }));
+
+    await expect.poll(() => calls.length).toBe(2);
+    expect(calls[1].texts).toEqual(['Welcome']);
+    expect(calls[0].settled).toBe(false);
+
+    const status = () => win.document.getElementById('__sk-yt-caption-status')?.textContent;
+    await expect.poll(status).toBe('翻譯中…');
+    calls[0].gate.resolve(settleOld);
+    await expect.poll(() => calls[0].settled).toBe(true);
+    await drain();
+    await afterOld({ win, status, calls, video });
+
+    calls[1].gate.resolve({ ok: true, result: ['歡迎'] });
+    await first;
+    const segment = win.document.querySelector('.ytp-caption-segment');
+    await expect.poll(() => segment.textContent).toBe('歡迎');
+    expect(win.__SK.YT.captionMap.get('welcome')).toBe('歡迎');
+    expect(status() || '').not.toContain('old video failed');
+    expect(status() || '').not.toContain('舊譯');
+    expect(calls).toHaveLength(2);
+  } finally {
+    for (const call of calls) call.gate.resolve({ ok: true, result: call.texts });
+    win.__SK?.stopYouTubeTranslation?.();
+    win.close();
+  }
+}
+
+test('an in-flight caption from the previous video does not block or fail the next video', async () => {
+  await welcomeAcrossNavigation(
+    { ok: false, error: 'old video failed' },
+    ({ win, status, calls, video }) => {
+      expect(status()).toBe('翻譯中…');
+      expect(win.__SK.YT.translatingWindows.has(0)).toBe(true);
+      expect(win.document.querySelector('.ytp-caption-segment').textContent).toBe('Welcome');
+      video.currentTime = 0;
+      video.dispatchEvent(new win.Event('seeked'));
+      return drain().then(() => {
+        expect(calls).toHaveLength(2);
+      });
+    },
+  );
+});
+
+test('a finished request from the previous video does not replace the next caption', async () => {
+  await welcomeAcrossNavigation(
+    { ok: true, result: ['舊譯'] },
+    ({ win, status, calls, video }) => {
+      expect(win.document.querySelector('.ytp-caption-segment').textContent).toBe('Welcome');
+      expect(win.__SK.YT.captionMap.has('welcome')).toBe(false);
+      expect(status()).toBe('翻譯中…');
+      expect(win.__SK.YT.translatingWindows.has(0)).toBe(true);
+      video.currentTime = 0;
+      video.dispatchEvent(new win.Event('seeked'));
+      return drain().then(() => {
+        expect(calls).toHaveLength(2);
+      });
+    },
+  );
+});
+
+test('a multiline placeholder does not complete a later standalone caption', async () => {
+  const calls = [];
+  const dom = domWith(
+    `<div class="ytp-caption-window-container">
+       <div class="caption-window" id="cap">
+         <span class="ytp-caption-segment" id="line-a">Wait</span>
+         <span class="ytp-caption-segment" id="line-b">Go</span>
+       </div>
+     </div>
+     <video></video>`,
+    'multiline',
+  );
+  const win = dom.window;
+  const pageBrowser = browserMock(async (msg) => {
+    if (msg?.type !== 'TRANSLATE_SUBTITLE_BATCH') return { ok: true };
+    const texts = [...(msg.payload?.texts || [])];
+    const gate = deferred();
+    calls.push({ texts, gate });
+    const outcome = await gate.promise;
+    return { ok: true, result: outcome.result, usage: usage() };
+  });
+  win.chrome = pageBrowser;
+  win.browser = pageBrowser;
+
+  try {
+    loadYouTube(win);
+    win.__SK.YT.rawSegments = [
+      { startMs: 1000, endMs: 3000, text: 'Wait', normText: 'wait', groupId: 1 },
+      { startMs: 1000, endMs: 3000, text: 'Go', normText: 'go', groupId: 1 },
+      { startMs: 31000, endMs: 33000, text: 'GO', normText: 'go', groupId: null },
+    ];
+    const video = win.document.querySelector('video');
+    video.currentTime = 0;
+
+    const started = win.__SK.translateYouTubeSubtitles();
+    await expect.poll(() => calls.length).toBe(1);
+    expect(calls[0].texts).toEqual(['Wait Go']);
+    calls[0].gate.resolve({ result: ['等候 走'] });
+    await started;
+
+    expect(win.document.getElementById('line-a').textContent).toBe('等候 走');
+    expect(win.document.getElementById('line-b').textContent).toBe('');
+    expect(win.__SK.YT.captionMap.has('go')).toBe(false);
+    expect(win.__SK.YT.captionMap.has('wait')).toBe(false);
+    expect(win.__SK.YT.translatedWindows.has(0)).toBe(true);
+    expect(win.__SK.YT.translatedWindows.has(30000)).toBe(false);
+
+    const cap = win.document.getElementById('cap');
+    cap.replaceChildren();
+    const standalone = win.document.createElement('span');
+    standalone.className = 'ytp-caption-segment';
+    standalone.textContent = 'GO';
+    cap.appendChild(standalone);
+    video.currentTime = 30;
+    video.dispatchEvent(new win.Event('seeked'));
+
+    await expect.poll(() => calls.length).toBe(2);
+    expect(calls[1].texts).toEqual(['GO']);
+    expect(standalone.textContent).toBe('GO');
+    calls[1].gate.resolve({ result: ['走'] });
+    await expect.poll(() => standalone.textContent).toBe('走');
+    expect(win.__SK.YT.captionMap.get('go')).toBe('走');
+    expect(win.__SK.YT.translatedWindows.has(30000)).toBe(true);
+
+    cap.replaceChildren();
+    const againA = win.document.createElement('span');
+    againA.className = 'ytp-caption-segment';
+    againA.textContent = 'Wait';
+    const againB = win.document.createElement('span');
+    againB.className = 'ytp-caption-segment';
+    againB.textContent = 'Go';
+    cap.append(againA, againB);
+    video.currentTime = 0;
+    video.dispatchEvent(new win.Event('seeked'));
+    await expect.poll(() => againA.textContent).toBe('等候 走');
+    expect(againB.textContent).toBe('');
+    expect(calls).toHaveLength(2);
+  } finally {
+    for (const call of calls) call.gate.resolve({ result: call.texts });
+    win.__SK?.stopYouTubeTranslation?.();
+    win.close();
+  }
+});
+
+test('a later group that only shares a line is sent after the pending group settles', async () => {
+  const calls = [];
+  const dom = domWith(
+    `<div class="ytp-caption-window-container"></div><video></video>`,
+    'overlap',
+  );
+  const win = dom.window;
+  const pageBrowser = browserMock(async (msg) => {
+    if (msg?.type !== 'TRANSLATE_SUBTITLE_BATCH') return { ok: true };
+    const texts = [...(msg.payload?.texts || [])];
+    const gate = deferred();
+    calls.push({ texts, gate });
+    const outcome = await gate.promise;
+    return { ok: true, result: outcome.result, usage: usage() };
+  });
+  win.chrome = pageBrowser;
+  win.browser = pageBrowser;
+
+  try {
+    loadYouTube(win);
+    win.__SK.YT.rawSegments = [
+      { startMs: 1000, endMs: 3000, text: 'Hello', normText: 'hello', groupId: 1 },
+      { startMs: 1000, endMs: 3000, text: 'world', normText: 'world', groupId: 1 },
+      { startMs: 31000, endMs: 33000, text: 'hello', normText: 'hello', groupId: 2 },
+      { startMs: 31000, endMs: 33000, text: 'again', normText: 'again', groupId: 2 },
+    ];
+    const video = win.document.querySelector('video');
+    video.currentTime = 0;
+
+    const started = win.__SK.translateYouTubeSubtitles();
+    await expect.poll(() => calls.length).toBe(1);
+    expect(calls[0].texts).toEqual(['Hello world']);
+
+    video.currentTime = 30;
+    video.dispatchEvent(new win.Event('seeked'));
+    await drain();
+    expect(calls).toHaveLength(1);
+    expect(win.__SK.YT.translatedWindows.has(30000)).toBe(false);
+
+    calls[0].gate.resolve({ result: ['你好 世界'] });
+    await started;
+    await expect.poll(() => calls.length).toBe(2);
+    expect(calls[1].texts).toEqual(['hello again']);
+    calls[1].gate.resolve({ result: ['你好 再'] });
+    await expect.poll(() => win.__SK.YT.translatedWindows.has(30000)).toBe(true);
+    expect(win.__SK.YT.translatedWindows.has(0)).toBe(true);
+    const texts = calls.map(call => call.texts.join('|'));
+    expect(texts.filter(item => item === 'Hello world')).toHaveLength(1);
+    expect(texts.filter(item => item === 'hello again')).toHaveLength(1);
+  } finally {
+    for (const call of calls) call.gate.resolve({ result: call.texts });
+    win.__SK?.stopYouTubeTranslation?.();
+    win.close();
+  }
+});
+
+test('a seek while activation is reading settings does not send the same caption twice', async () => {
+  const calls = [];
+  const sendGate = deferred();
+  const dom = domWith(
+    `<div class="ytp-caption-window-container"></div><video></video>`,
+    'settings-race',
+  );
+  const win = dom.window;
+  const storageGate = deferred();
+  let storageWaits = 0;
+  const pageBrowser = browserMock(
+    async (msg) => {
+      if (msg?.type !== 'TRANSLATE_SUBTITLE_BATCH') return { ok: true };
+      const texts = [...(msg.payload?.texts || [])];
+      calls.push(texts);
+      await sendGate.promise;
+      return {
+        ok: true,
+        result: texts.map(text => `譯${text}`),
+        usage: usage(),
+      };
+    },
+    async () => {
+      storageWaits += 1;
+      await storageGate.promise;
+      return {};
+    },
+  );
+  win.chrome = pageBrowser;
+  win.browser = pageBrowser;
+
+  try {
+    loadYouTube(win);
+    win.__SK.YT.rawSegments = [
+      { startMs: 1000, endMs: 2000, text: 'Alpha', normText: 'alpha', groupId: null },
+      { startMs: 5000, endMs: 6000, text: 'Beta', normText: 'beta', groupId: null },
+    ];
+    const video = win.document.querySelector('video');
+    video.currentTime = 0;
+
+    const pending = win.__SK.translateYouTubeSubtitles();
+    await expect.poll(() => storageWaits).toBe(1);
+    video.currentTime = 0.4;
+    video.dispatchEvent(new win.Event('seeked'));
+    await expect.poll(() => storageWaits).toBe(2);
+
+    storageGate.resolve();
+    await expect.poll(() => calls.length).toBeGreaterThan(0);
+    await drain();
+    // The first batch is still held. A second caller that entered during the
+    // settings read would already have sent Alpha again, or Beta.
+    expect(calls).toEqual([['Alpha']]);
+    sendGate.resolve();
+    await pending;
+    await expect.poll(() => win.__SK.YT.translatedWindows.has(0)).toBe(true);
+    await drain();
+    expect(calls).toEqual([['Alpha'], ['Beta']]);
+    expect(win.__SK.YT.translatingWindows.size).toBe(0);
+  } finally {
+    storageGate.resolve();
+    sendGate.resolve();
+    win.__SK?.stopYouTubeTranslation?.();
+    win.close();
+  }
+});
+
+test('a timeupdate while activation is reading settings does not send the second caption twice', async () => {
+  const calls = [];
+  const sendGate = deferred();
+  const dom = domWith(
+    `<div class="ytp-caption-window-container"></div><video></video>`,
+    'settings-timeupdate',
+  );
+  const win = dom.window;
+  const storageGate = deferred();
+  let storageWaits = 0;
+  const pageBrowser = browserMock(
+    async (msg) => {
+      if (msg?.type !== 'TRANSLATE_SUBTITLE_BATCH') return { ok: true };
+      const texts = [...(msg.payload?.texts || [])];
+      calls.push(texts);
+      await sendGate.promise;
+      return {
+        ok: true,
+        result: texts.map(text => `譯${text}`),
+        usage: usage(),
+      };
+    },
+    async () => {
+      storageWaits += 1;
+      await storageGate.promise;
+      return {};
+    },
+  );
+  win.chrome = pageBrowser;
+  win.browser = pageBrowser;
+
+  try {
+    loadYouTube(win);
+    win.__SK.YT.rawSegments = [
+      { startMs: 1000, endMs: 2000, text: 'Alpha', normText: 'alpha', groupId: null },
+      { startMs: 5000, endMs: 6000, text: 'Beta', normText: 'beta', groupId: null },
+    ];
+    const video = win.document.querySelector('video');
+    video.currentTime = 0;
+
+    const pending = win.__SK.translateYouTubeSubtitles();
+    await expect.poll(() => storageWaits).toBe(1);
+    video.currentTime = 0.4;
+    video.dispatchEvent(new win.Event('timeupdate'));
+    await expect.poll(() => storageWaits).toBe(2);
+
+    storageGate.resolve();
+    await expect.poll(() => calls.length).toBeGreaterThan(0);
+    await drain();
+    // Alpha is the only request so far. A second caller that entered this
+    // window during the settings read would already have sent it again, and
+    // would send Beta twice once this request returns.
+    expect(calls).toEqual([['Alpha']]);
+    expect(calls.filter(texts => texts.includes('Beta'))).toHaveLength(0);
+    sendGate.resolve();
+    await pending;
+    await expect.poll(() => win.__SK.YT.translatedWindows.has(0)).toBe(true);
+    await drain();
+    expect(calls).toEqual([['Alpha'], ['Beta']]);
+    expect(calls.filter(texts => texts.includes('Beta'))).toHaveLength(1);
+    expect(win.__SK.YT.translatingWindows.size).toBe(0);
+  } finally {
+    storageGate.resolve();
+    sendGate.resolve();
+    win.__SK?.stopYouTubeTranslation?.();
+    win.close();
+  }
+});
+
+test('grouped Good and bye do not finish a later standalone Bye', async () => {
+  const calls = [];
+  const dom = domWith(
+    `<div class="ytp-caption-window-container">
+       <div class="caption-window" id="cap">
+         <span class="ytp-caption-segment" id="line-a">Good</span>
+         <span class="ytp-caption-segment" id="line-b">bye</span>
+       </div>
+     </div>
+     <video></video>`,
+    'good-bye',
+  );
+  const win = dom.window;
+  const pageBrowser = browserMock(async (msg) => {
+    if (msg?.type !== 'TRANSLATE_SUBTITLE_BATCH') return { ok: true };
+    const texts = [...(msg.payload?.texts || [])];
+    const gate = deferred();
+    calls.push({ texts, gate });
+    const outcome = await gate.promise;
+    return { ok: true, result: outcome.result, usage: usage() };
+  });
+  win.chrome = pageBrowser;
+  win.browser = pageBrowser;
+
+  try {
+    loadYouTube(win);
+    win.__SK.YT.rawSegments = [
+      { startMs: 0, endMs: 2000, text: 'Good', normText: 'good', groupId: 1 },
+      { startMs: 0, endMs: 2000, text: 'bye', normText: 'bye', groupId: 1 },
+      { startMs: 31000, endMs: 33000, text: 'Bye', normText: 'bye', groupId: null },
+    ];
+    const video = win.document.querySelector('video');
+    video.currentTime = 0;
+
+    const started = win.__SK.translateYouTubeSubtitles();
+    await expect.poll(() => calls.length).toBe(1);
+    expect(calls[0].texts).toEqual(['Good bye']);
+    calls[0].gate.resolve({ result: ['好 再見'] });
+    await started;
+
+    expect(win.document.getElementById('line-a').textContent).toBe('好 再見');
+    expect(win.document.getElementById('line-b').textContent).toBe('');
+    expect(win.__SK.YT.captionMap.has('bye')).toBe(false);
+    expect(win.__SK.YT.translatedWindows.has(0)).toBe(true);
+    expect(win.__SK.YT.translatedWindows.has(30000)).toBe(false);
+
+    const cap = win.document.getElementById('cap');
+    cap.replaceChildren();
+    const standalone = win.document.createElement('span');
+    standalone.className = 'ytp-caption-segment';
+    standalone.textContent = 'Bye';
+    cap.appendChild(standalone);
+    video.currentTime = 31;
+    video.dispatchEvent(new win.Event('seeked'));
+
+    await expect.poll(() => calls.length).toBe(2);
+    expect(calls[1].texts).toEqual(['Bye']);
+    expect(standalone.textContent).toBe('Bye');
+    calls[1].gate.resolve({ result: ['再見'] });
+    await expect.poll(() => standalone.textContent).toBe('再見');
+    expect(win.__SK.YT.captionMap.get('bye')).toBe('再見');
+    expect(win.__SK.YT.translatedWindows.has(30000)).toBe(true);
+  } finally {
+    for (const call of calls) call.gate.resolve({ result: call.texts });
+    win.__SK?.stopYouTubeTranslation?.();
+    win.close();
+  }
+});
+
+test('a displayed caption failure clears when playback leaves its window', async () => {
+  const calls = [];
+  const dom = domWith(
+    `<div class="ytp-caption-window-container">
+       <span class="ytp-caption-segment">Hello subtitle</span>
+     </div>
+     <video></video>`,
+    'failure-window',
+  );
+  const win = dom.window;
+  const pageBrowser = browserMock(async (msg) => {
+    if (msg?.type !== 'TRANSLATE_SUBTITLE_BATCH') return { ok: true };
+    const texts = [...(msg.payload?.texts || [])];
+    calls.push(texts);
+    if (texts.includes('Hello subtitle')) return { ok: false, error: 'nope' };
+    return {
+      ok: true,
+      result: texts.map(() => '好'),
+      usage: usage(),
+    };
+  });
+  win.chrome = pageBrowser;
+  win.browser = pageBrowser;
+
+  try {
+    loadYouTube(win);
+    win.__SK.YT.rawSegments = [
+      { startMs: 1000, endMs: 3000, text: 'Hello subtitle', normText: 'hello subtitle', groupId: null },
+      { startMs: 31000, endMs: 33000, text: 'ok', normText: 'ok', groupId: null },
+    ];
+    const video = win.document.querySelector('video');
+    video.currentTime = 30;
+    await win.__SK.translateYouTubeSubtitles();
+    expect(calls).toEqual([['ok']]);
+    expect(win.__SK.YT.translatedWindows.has(30000)).toBe(true);
+
+    video.currentTime = 0;
+    video.dispatchEvent(new win.Event('seeked'));
+    const status = () => win.document.getElementById('__sk-yt-caption-status');
+    await expect.poll(() => status()?.textContent).toBe('翻譯失敗：nope');
+    expect(calls).toEqual([['ok'], ['Hello subtitle']]);
+
+    video.currentTime = 1;
+    video.dispatchEvent(new win.Event('timeupdate'));
+    await drain();
+    expect(status()?.isConnected).toBe(true);
+    expect(status()?.textContent).toBe('翻譯失敗：nope');
+
+    video.currentTime = 30;
+    video.dispatchEvent(new win.Event('seeked'));
+    await drain();
+    expect(status()).toBeNull();
+    expect(calls).toEqual([['ok'], ['Hello subtitle']]);
+    expect(win.__SK.YT.translatedWindows.has(30000)).toBe(true);
+  } finally {
+    win.__SK?.stopYouTubeTranslation?.();
+    win.close();
+  }
+});
