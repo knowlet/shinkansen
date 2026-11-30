@@ -309,6 +309,29 @@
     return `https://docs.google.com/document/d/${match[1]}/mobilebasic`;
   }
 
+  // 頁面翻譯的身份。SPA 導航先中止舊的那輪，再啟動新的一輪。
+  // 舊的那輪晚點才跑到 abort cleanup 和 finally 時，不能換掉新一輪的失敗表，
+  // 也不能清掉新一輪的 abort controller。
+  let pageTranslationSeq = 0;
+
+  function beginPageTranslation() {
+    pageTranslationSeq += 1;
+    const session = { id: pageTranslationSeq };
+    STATE.pageTranslation = session;
+    SK.clearSessionFailures();
+    return session;
+  }
+
+  function pageTranslationIsCurrent(session) {
+    return !!session && STATE.pageTranslation === session;
+  }
+
+  function endPageTranslation(session, controller) {
+    if (!pageTranslationIsCurrent(session)) return;
+    STATE.translating = false;
+    if (STATE.abortController === controller) STATE.abortController = null;
+  }
+
   // ─── translatePage ───────────────────────────────────
 
   SK.translatePage = async function translatePage(options = {}) {
@@ -372,17 +395,17 @@
       }
     }
 
-    SK.clearSessionFailures();
+    const pageSession = beginPageTranslation();
     STATE.translating = true;
-    STATE.abortController = new AbortController();
+    const abortController = new AbortController();
+    STATE.abortController = abortController;
     const translateStartTime = Date.now();
-    const abortSignal = STATE.abortController.signal;
+    const abortSignal = abortController.signal;
 
     let units = SK.collectParagraphs();
     if (units.length === 0) {
       SK.showToast('error', '找不到可翻譯的內容', { autoHideMs: 3000 });
-      STATE.translating = false;
-      STATE.abortController = null;
+      endPageTranslation(pageSession, abortController);
       return;
     }
 
@@ -522,18 +545,22 @@
 
       if (abortSignal.aborted) {
         SK.sendLog('info', 'translate', 'translation aborted', { done, total });
-        if (STATE.originalHTML.size > 0) {
-          STATE.originalHTML.forEach((originalHTML, el) => {
-            el.innerHTML = originalHTML;
-            el.removeAttribute('data-shinkansen-translated');
-          });
-          STATE.originalHTML.clear();
+        if (pageTranslationIsCurrent(pageSession)) {
+          if (STATE.originalHTML.size > 0) {
+            STATE.originalHTML.forEach((originalHTML, el) => {
+              el.innerHTML = originalHTML;
+              el.removeAttribute('data-shinkansen-translated');
+            });
+            STATE.originalHTML.clear();
+          }
+          STATE.translated = false;
+          SK.clearSessionFailures();
+          SK.showToast('success', '已取消翻譯', { progress: 1, stopTimer: true, autoHideMs: 2000 });
         }
-        STATE.translated = false;
-        SK.clearSessionFailures();
-        SK.showToast('success', '已取消翻譯', { progress: 1, stopTimer: true, autoHideMs: 2000 });
         return;
       }
+
+      if (!pageTranslationIsCurrent(pageSession)) return;
 
       if (failures.length) {
         const failedSegs = failures.reduce((s, f) => s + f.count, 0);
@@ -630,12 +657,11 @@
       SK.startSpaObserver();
     } catch (err) {
       SK.sendLog('error', 'translate', 'translatePage error', { error: err.message || String(err) });
-      if (!abortSignal.aborted) {
+      if (!abortSignal.aborted && pageTranslationIsCurrent(pageSession)) {
         SK.showToast('error', `翻譯失敗:${err.message}`, { stopTimer: true });
       }
     } finally {
-      STATE.translating = false;
-      STATE.abortController = null;
+      endPageTranslation(pageSession, abortController);
     }
   };
 
@@ -792,17 +818,17 @@
       }
     }
 
-    SK.clearSessionFailures();
+    const pageSession = beginPageTranslation();
     STATE.translating = true;
-    STATE.abortController = new AbortController();
+    const abortController = new AbortController();
+    STATE.abortController = abortController;
     const translateStartTime = Date.now();
-    const abortSignal = STATE.abortController.signal;
+    const abortSignal = abortController.signal;
 
     let units = SK.collectParagraphs();
     if (units.length === 0) {
       SK.showToast('error', '找不到可翻譯的內容', { autoHideMs: 3000 });
-      STATE.translating = false;
-      STATE.abortController = null;
+      endPageTranslation(pageSession, abortController);
       return;
     }
 
@@ -828,18 +854,22 @@
       });
 
       if (abortSignal.aborted) {
-        if (STATE.originalHTML.size > 0) {
-          STATE.originalHTML.forEach((originalHTML, el) => {
-            el.innerHTML = originalHTML;
-            el.removeAttribute('data-shinkansen-translated');
-          });
-          STATE.originalHTML.clear();
+        if (pageTranslationIsCurrent(pageSession)) {
+          if (STATE.originalHTML.size > 0) {
+            STATE.originalHTML.forEach((originalHTML, el) => {
+              el.innerHTML = originalHTML;
+              el.removeAttribute('data-shinkansen-translated');
+            });
+            STATE.originalHTML.clear();
+          }
+          STATE.translated = false;
+          SK.clearSessionFailures();
+          SK.showToast('success', '已取消翻譯', { progress: 1, stopTimer: true, autoHideMs: 2000 });
         }
-        STATE.translated = false;
-        SK.clearSessionFailures();
-        SK.showToast('success', '已取消翻譯', { progress: 1, stopTimer: true, autoHideMs: 2000 });
         return;
       }
+
+      if (!pageTranslationIsCurrent(pageSession)) return;
 
       if (failures.length) {
         const failedSegs = failures.reduce((s, f) => s + f.count, 0);
@@ -879,12 +909,11 @@
       SK.startSpaObserver();
     } catch (err) {
       SK.sendLog('error', 'translate', 'translatePageGoogle error', { error: err.message || String(err) });
-      if (!abortSignal.aborted) {
+      if (!abortSignal.aborted && pageTranslationIsCurrent(pageSession)) {
         SK.showToast('error', `翻譯失敗：${err.message}`, { stopTimer: true });
       }
     } finally {
-      STATE.translating = false;
-      STATE.abortController = null;
+      endPageTranslation(pageSession, abortController);
     }
   };
 

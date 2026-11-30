@@ -139,6 +139,7 @@
     spaObserver.observe(document.body, {
       childList: true,
       subtree: true,
+      characterData: true,
     });
     if (!contentGuardInterval) {
       contentGuardInterval = setInterval(runContentGuard, GUARD_SWEEP_INTERVAL_MS);
@@ -195,12 +196,30 @@
     return restored;
   };
 
+  // textContent 只換掉文字節點。失敗段落沒有 translated 標記，這次變動
+  // 不會被「新增元素」的條件看到，排程重掃結束後新文字就再也不會送出。
+  function failedParagraphTextChanged(mutation) {
+    const failed = STATE.sessionFailures;
+    if (!failed) return false;
+    if (mutation.type !== 'characterData' && mutation.type !== 'childList') return false;
+    let node = mutation.target;
+    while (node) {
+      if (failed.has(node)) {
+        if (node.nodeType !== 1) return (node.textContent || '') !== failed.get(node);
+        return SK.unitRequestText({ el: node }) !== failed.get(node);
+      }
+      node = node.parentElement || null;
+    }
+    return false;
+  }
+
   function onSpaObserverMutations(mutations) {
     if (!STATE.translated) { stopSpaObserver(); return; }
     if (spaObserverRescanCount >= SK.SPA_OBSERVER_MAX_RESCANS) return;
 
     const hasNewContent = mutations.some(m =>
-      m.type === 'childList' && m.addedNodes.length > 0 &&
+      failedParagraphTextChanged(m) ||
+      (m.type === 'childList' && m.addedNodes.length > 0 &&
       // 排除已翻譯節點內部的變動
       !(m.target.nodeType === 1 && m.target.closest?.('[data-shinkansen-translated]')) &&
       // v1.2.13: 排除 YouTube 字幕容器的 DOM 變動（字幕翻譯替換文字時不觸發 SPA rescan）
@@ -209,7 +228,7 @@
         n.nodeType === Node.ELEMENT_NODE && n.textContent.trim().length > 10 &&
         !n.classList?.contains('ytp-caption-segment') &&
         !n.closest?.('.ytp-caption-window-container')
-      )
+      ))
     );
     if (!hasNewContent) return;
 

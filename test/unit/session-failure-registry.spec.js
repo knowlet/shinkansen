@@ -1,7 +1,7 @@
 // Failed paragraphs are skipped only while the same node still has the text
-// that was sent. A feed that reuses the element for a new item is translated.
-// Each session has its own weak registry: a response from the previous
-// session does not mark paragraphs in the session that replaced it.
+// that was sent. After the scheduled rescans finish, changing that text is
+// translated. Each page translation keeps its own registry and abort
+// controller: cleanup from an aborted translation does not replace them.
 import { test, expect } from '@playwright/test';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -77,24 +77,115 @@ async function flushMicrotasks() {
   for (let i = 0; i < 50; i += 1) await Promise.resolve();
 }
 
-test('a reused paragraph is skipped only while its text still matches the failed request', async () => {
-  const win = loadPage('<!DOCTYPE html><html lang="en"><body><article></article></body></html>');
-  installBrowser(win, async () => ({ ok: true }));
+async function flushMacrotask() {
+  await new Promise(resolve => setTimeout(resolve, 0));
+}
+
+test('a failed paragraph is sent again when its text changes after the scheduled rescans', async () => {
+  const requests = [];
+  const win = loadPage(
+    `<!DOCTYPE html><html lang="en"><body><article>
+      <p id="item">${SECOND}</p>
+    </article></body></html>`,
+  );
+  installBrowser(win, async (msg) => {
+    if (msg?.type !== 'TRANSLATE_BATCH_GOOGLE') return { ok: true };
+    const texts = [...(msg.payload?.texts || [])];
+    requests.push(texts);
+    if (texts.length === 1 && texts[0] === SECOND) {
+      return { ok: false, error: 'Google Translate segment count mismatch: expected 1, received 0' };
+    }
+    return {
+      ok: true,
+      result: texts.map(text => `譯:${text}`),
+      usage: { engine: 'google', chars: texts.join('').length, cacheHits: 0 },
+    };
+  });
+
   try {
     prepareDom(win);
-    const paragraph = win.document.createElement('p');
-    paragraph.textContent = SECOND;
-    win.document.querySelector('article').appendChild(paragraph);
-    win.__SK.STATE.translatedBy = 'google';
-    const session = win.__SK.STATE.sessionFailures;
-    const unit = { el: paragraph };
-    win.__SK.recordSessionFailures([unit], [win.__SK.unitRequestText(unit)], session);
+    win.__SK.RESCAN_DELAYS_MS = [0, 0];
+    win.__SK.SPA_OBSERVER_DEBOUNCE_MS = 0;
+    await win.__SK.translatePageGoogle();
+    expect(requests).toEqual([[SECOND]]);
 
-    expect(win.__SK.excludeSessionFailures([unit])).toEqual([]);
-    paragraph.textContent = REPLACED;
-    expect(win.__SK.excludeSessionFailures([{ el: paragraph }]).map(item => item.el)).toEqual([paragraph]);
+    await flushMacrotask();
+    await flushMacrotask();
+    expect(requests).toEqual([[SECOND]]);
+
+    win.document.getElementById('item').textContent = REPLACED;
+    await expect.poll(() => requests.some(texts => texts.includes(REPLACED))).toBe(true);
+    expect(requests.filter(texts => texts.includes(SECOND))).toHaveLength(1);
+    expect(requests.filter(texts => texts.includes(REPLACED))).toHaveLength(1);
   } finally {
     win.close();
+  }
+});
+
+test('an aborted page session does not replace the next session on either engine', async () => {
+  const TEXT = 'Hello from the paragraph that stays pending.';
+  for (const engine of ['google', 'gemini']) {
+    const messageType = engine === 'google' ? 'TRANSLATE_BATCH_GOOGLE' : 'TRANSLATE_BATCH';
+    const requests = [];
+    let releaseA;
+    let releaseB;
+    const heldA = new Promise(resolve => { releaseA = resolve; });
+    const heldB = new Promise(resolve => { releaseB = resolve; });
+    const win = loadPage(
+      `<!DOCTYPE html><html lang="en"><body><article><p id="item">${TEXT}</p></article></body></html>`,
+    );
+    installBrowser(win, async (msg) => {
+      if (msg?.type !== messageType) return { ok: true };
+      const texts = [...(msg.payload?.texts || [])];
+      requests.push(texts);
+      const release = requests.length === 1 ? heldA : heldB;
+      const outcome = await release;
+      if (!outcome.ok) return { ok: false, error: outcome.error };
+      return {
+        ok: true,
+        result: texts.map(text => `譯:${text}`),
+        usage: { engine, chars: texts.join('').length, cacheHits: 0, inputTokens: 1, outputTokens: 1 },
+      };
+    });
+
+    try {
+      prepareDom(win);
+      win.__SK.RESCAN_DELAYS_MS = [0, 0];
+      const translate = engine === 'google'
+        ? () => win.__SK.translatePageGoogle()
+        : () => win.__SK.translatePage();
+      const first = translate();
+      await expect.poll(() => requests.length).toBe(1);
+
+      const state = win.__SK.STATE;
+      state.abortController.abort();
+      state.translating = false;
+      state.abortController = null;
+      win.__SK.clearSessionFailures();
+
+      const second = translate();
+      await expect.poll(() => requests.length).toBe(2);
+      const nextFailures = state.sessionFailures;
+      const nextController = state.abortController;
+      const paragraph = win.document.getElementById('item');
+
+      releaseA({ ok: false, error: 'session A failed after it was aborted' });
+      await first;
+      expect(state.sessionFailures).toBe(nextFailures);
+      expect(state.abortController).toBe(nextController);
+      expect(state.translating).toBe(true);
+
+      releaseB({ ok: false, error: 'Google Translate segment count mismatch: expected 1, received 0' });
+      await second;
+      expect(nextFailures.get(paragraph)).toBe(TEXT);
+      await flushMacrotask();
+      await flushMacrotask();
+      expect(requests.filter(texts => texts.includes(TEXT))).toHaveLength(2);
+    } finally {
+      releaseA({ ok: false, error: 'cleanup' });
+      releaseB({ ok: false, error: 'cleanup' });
+      win.close();
+    }
   }
 });
 
