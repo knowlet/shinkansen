@@ -190,6 +190,9 @@
     spaObserverSeenTexts.clear();
     spaObserverGeneration += 1;
   }
+  SK.spaTrackedUrl = function spaTrackedUrl() {
+    return spaLastUrl;
+  };
   SK.stopSpaObserver = stopSpaObserver;
   SK.isSpaObserverActive = () => spaObserver != null;
 
@@ -260,6 +263,17 @@
     }
     return (unit.el?.innerText || '').trim();
   }
+  SK.unitPlainText = unitText;
+
+  // A scroll update calls replaceState, which keeps the tracked URL in sync.
+  // A route change that the poll has not seen leaves location.href ahead of it.
+  // Rescan units also remember the source text, so a reused paragraph is rejected.
+  SK.rescanStillOnRoute = function rescanStillOnRoute(routeUrl, sources, batchUnits) {
+    if (location.href !== routeUrl) {
+      if (SK.spaTrackedUrl() !== location.href) return false;
+    }
+    return (batchUnits || []).every((unit) => SK.unitPlainText(unit) === sources.get(unit));
+  };
 
   async function spaObserverRescan() {
     const generation = spaObserverGeneration;
@@ -291,7 +305,13 @@
     SK.sendLog('info', 'spa', `SPA observer rescan #${spaObserverRescanCount}`, { newUnits: newUnits.length });
     SK.showToast('loading', `翻譯新內容… 0 / ${newUnits.length}`, { progress: 0, startTimer: true });
     try {
-      const stillCurrent = () => generation === spaObserverGeneration && STATE.translated;
+      const routeUrl = location.href;
+      const sources = new Map(newUnits.map((unit) => [unit, SK.unitPlainText(unit)]));
+      const stillCurrent = (batchUnits) => (
+        generation === spaObserverGeneration
+        && STATE.translated
+        && SK.rescanStillOnRoute(routeUrl, sources, batchUnits || newUnits)
+      );
       const { done, failures } = await SK.translateUnits(newUnits, {
         beforeInject: stillCurrent,
         onProgress: (d, t) => {

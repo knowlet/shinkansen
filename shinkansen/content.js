@@ -125,8 +125,14 @@
     const newUnits = SK.collectParagraphs();
     if (newUnits.length > 0) {
       try {
+        const routeUrl = location.href;
+        const sources = new Map(newUnits.map((unit) => [unit, SK.unitPlainText(unit)]));
         const { done, failures } = await SK.translateUnits(newUnits, {
-          beforeInject: () => generation === rescanGeneration && STATE.translated,
+          beforeInject: (batchUnits) => (
+            generation === rescanGeneration
+            && STATE.translated
+            && SK.rescanStillOnRoute(routeUrl, sources, batchUnits || newUnits)
+          ),
         });
         if (generation !== rescanGeneration || !STATE.translated) return;
         if (done > 0) {
@@ -278,11 +284,8 @@
         const apiCalls = job.texts.length - cacheHit;
         SK.sendLog('info', 'translate', `batch ${batchIdx + 1}/${jobs.length} done`, { elapsed, cacheHits: cacheHit, apiCalls });
         if (!response?.ok) throw new Error(response?.error || '未知錯誤');
-        // A restore can cancel the rescan while this response is in flight.
-        // The generation check used to run only after injection, which put the
-        // translation back onto a page that had already been restored.
-        if (signal?.aborted || (beforeInject && beforeInject() === false)) return;
-        const translations = response.result;
+        // Bill the response even when navigation keeps it off the page.
+        // The background has already added the same charge to global usage.
         if (response.usage) {
           pageUsage.inputTokens += response.usage.inputTokens || 0;
           pageUsage.outputTokens += response.usage.outputTokens || 0;
@@ -294,6 +297,11 @@
         }
         if (response.rpdExceeded) rpdWarning = true;
         if (response.hadMismatch) hadAnyMismatch = true;
+        // A restore can cancel the rescan while this response is in flight.
+        // The generation check used to run only after injection, which put the
+        // translation back onto a page that had already been restored.
+        if (signal?.aborted || (beforeInject && beforeInject(job.units) === false)) return;
+        const translations = response.result;
         translations.forEach((tr, j) => SK.injectTranslation(job.units[j], tr, job.slots[j]));
         done += job.texts.length;
         if (onProgress) onProgress(done, total, hadAnyMismatch);
@@ -325,6 +333,24 @@
     const match = location.pathname.match(/^\/document\/d\/([^/]+)/);
     if (!match) return null;
     return `https://docs.google.com/document/d/${match[1]}/mobilebasic`;
+  }
+
+  // replaceState keeps the tracked URL on the new query string. A route change
+  // the poll has not seen leaves location.href ahead of that tracked URL.
+  function urlStillThisRoute(pageUrl) {
+    if (location.href === pageUrl) return true;
+    return typeof SK.spaTrackedUrl === 'function' && SK.spaTrackedUrl() === location.href;
+  }
+
+  function unitStillOnPage(unit, captured) {
+    if (SK.unitPlainText(unit) === captured) return true;
+    const el = unit.el;
+    return !!(el && el.isConnected && STATE.originalHTML.has(el));
+  }
+
+  function pageStillCurrent(pageUrl, units, sources, batchUnits) {
+    if (!urlStillThisRoute(pageUrl)) return false;
+    return (batchUnits || units).every((unit) => unitStillOnPage(unit, sources.get(unit)));
   }
 
   // ─── translatePage ───────────────────────────────────
@@ -402,6 +428,7 @@
     let units = SK.collectParagraphs();
     const pageUrl = location.href;
     const pageTitle = document.title;
+    const unitSources = new Map(units.map((unit) => [unit, SK.unitPlainText(unit)]));
     if (units.length === 0) {
       SK.showToast('error', '找不到可翻譯的內容', { autoHideMs: 3000 });
       STATE.translating = false;
@@ -537,33 +564,18 @@
         glossary,
         signal: abortSignal,
         modelOverride: options.modelOverride || null,
-        // The navigation poll has not run yet. A reused paragraph on the new
-        // URL must not receive this route's translation.
-        beforeInject: () => location.href === pageUrl,
+        // replaceState for infinite scroll changes the query string without
+        // changing the paragraphs. A real route change does not.
+        beforeInject: (batchUnits) => pageStillCurrent(pageUrl, units, unitSources, batchUnits),
         onProgress: (d, t, mismatch) => SK.showToast('loading', `${labelPrefix}翻譯中… ${d} / ${t}`, {
           progress: d / t,
           mismatch: !!mismatch,
         }),
       });
 
-      if (abortSignal.aborted) {
-        // Navigation may already have finished another route. Restoring here
-        // would put that route's original HTML back and mark it untranslated.
-        if (STATE.abortController !== abortController) return;
-        SK.sendLog('info', 'translate', 'translation aborted', { done, total });
-        if (STATE.originalHTML.size > 0) {
-          STATE.originalHTML.forEach((originalHTML, el) => {
-            el.innerHTML = originalHTML;
-            el.removeAttribute('data-shinkansen-translated');
-          });
-          STATE.originalHTML.clear();
-        }
-        STATE.translated = false;
-        SK.showToast('success', '已取消翻譯', { progress: 1, stopTimer: true, autoHideMs: 2000 });
-        return;
-      }
-
-      if (done > 0) {
+      const recordedUsage = pageUsage.inputTokens || pageUsage.outputTokens
+        || pageUsage.billedInputTokens || pageUsage.billedCostUSD;
+      if (recordedUsage) {
         browser.runtime.sendMessage({
           type: 'LOG_USAGE',
           payload: {
@@ -582,7 +594,24 @@
         }).catch(() => {});
       }
 
-      if (location.href !== pageUrl) return;
+      if (abortSignal.aborted) {
+        // Navigation may already have finished another route. Restoring here
+        // would put that route's original HTML back and mark it untranslated.
+        if (STATE.abortController !== abortController) return;
+        SK.sendLog('info', 'translate', 'translation aborted', { done, total });
+        if (STATE.originalHTML.size > 0) {
+          STATE.originalHTML.forEach((originalHTML, el) => {
+            el.innerHTML = originalHTML;
+            el.removeAttribute('data-shinkansen-translated');
+          });
+          STATE.originalHTML.clear();
+        }
+        STATE.translated = false;
+        SK.showToast('success', '已取消翻譯', { progress: 1, stopTimer: true, autoHideMs: 2000 });
+        return;
+      }
+
+      if (!pageStillCurrent(pageUrl, units, unitSources)) return;
 
       if (failures.length) {
         const failedSegs = failures.reduce((s, f) => s + f.count, 0);
@@ -800,39 +829,67 @@
     };
     for (const el of STATE.originalHTML.keys()) remember(el);
     for (const el of STATE.translatedHTML.keys()) remember(el);
+    const items = [...elements.values()];
+    for (const item of items) {
+      const ancestor = nearestTrackedAncestor(item, items);
+      if (!ancestor) continue;
+      item.path = pathFromAncestor(ancestor.el, item.el);
+      item.ancestorEl = ancestor.el;
+    }
     return {
       translated: STATE.translated,
       translatedBy: STATE.translatedBy,
       stickyTranslate: STATE.stickyTranslate,
       stickySlot: STATE.stickySlot,
-      elements: [...elements.values()],
+      elements: items,
     };
   }
 
-  function liveNodeAfterRollback(item, claimed) {
-    if (item.el.isConnected && !claimed.has(item.el)) return item.el;
-    const tag = item.el.tagName;
-    if (!tag) return null;
-    const candidates = item.el.ownerDocument.getElementsByTagName(tag);
-    for (const candidate of candidates) {
-      if (!candidate.isConnected || claimed.has(candidate)) continue;
-      if (candidate.innerHTML === item.html) return candidate;
+  function nearestTrackedAncestor(item, items) {
+    let nearest = null;
+    for (const other of items) {
+      if (other === item || !other.el.contains(item.el)) continue;
+      if (!nearest || nearest.el.contains(other.el)) nearest = other;
     }
-    return null;
+    return nearest;
+  }
+
+  function pathFromAncestor(ancestor, node) {
+    const path = [];
+    let cur = node;
+    while (cur && cur !== ancestor) {
+      const parent = cur.parentElement;
+      if (!parent) return null;
+      path.push(Array.prototype.indexOf.call(parent.children, cur));
+      cur = parent;
+    }
+    return cur === ancestor ? path.reverse() : null;
+  }
+
+  function nodeAtPath(ancestor, path) {
+    let cur = ancestor;
+    for (const index of path) {
+      cur = cur && cur.children[index];
+    }
+    return cur || null;
   }
 
   function applyStickySurface(snapshot) {
     STATE.originalHTML.clear();
     STATE.translatedHTML.clear();
-    for (const item of snapshot.elements) {
+    const items = snapshot.elements;
+    for (const item of items) {
       if (!item.el.isConnected) continue;
       item.el.innerHTML = item.html;
     }
-    // A parent's innerHTML rebuilds its children. Maps must follow the live
-    // nodes, or the content guard keeps repairing a detached paragraph.
+    // A parent's innerHTML rebuilds its children. The path was captured while
+    // the old tree was intact, then resolved inside that ancestor.
     const claimed = new Set();
-    for (const item of snapshot.elements) {
-      const live = liveNodeAfterRollback(item, claimed);
+    for (const item of items) {
+      let live = item.el.isConnected && !claimed.has(item.el) ? item.el : null;
+      if (!live && item.ancestorEl && item.path && item.ancestorEl.isConnected) {
+        live = nodeAtPath(item.ancestorEl, item.path);
+      }
       if (!live) continue;
       claimed.add(live);
       if (item.translatedAttr == null) live.removeAttribute('data-shinkansen-translated');
@@ -977,7 +1034,7 @@
           ),
         ]);
         if (!response?.ok) throw new Error(response?.error || '未知錯誤');
-        if (signal?.aborted || (beforeInject && beforeInject() === false)) return;
+        if (signal?.aborted || (beforeInject && beforeInject(job.units) === false)) return;
         totalChars += response.usage?.chars || 0;
         const translations = response.result;
         translations.forEach((tr, j) => {
@@ -1068,6 +1125,7 @@
 
     let units = SK.collectParagraphs();
     const pageUrl = location.href;
+    const unitSources = new Map(units.map((unit) => [unit, SK.unitPlainText(unit)]));
     if (units.length === 0) {
       SK.showToast('error', '找不到可翻譯的內容', { autoHideMs: 3000 });
       STATE.translating = false;
@@ -1093,7 +1151,7 @@
     try {
       const { done, failures, chars } = await SK.translateUnitsGoogle(units, {
         signal: abortSignal,
-        beforeInject: () => location.href === pageUrl,
+        beforeInject: (batchUnits) => pageStillCurrent(pageUrl, units, unitSources, batchUnits),
         onProgress: (d, t) => SK.showToast('loading', `${labelPrefix}Google 翻譯中… ${d} / ${t}`, {
           progress: d / t,
         }),
@@ -1113,7 +1171,7 @@
         return;
       }
 
-      if (location.href !== pageUrl) return;
+      if (!pageStillCurrent(pageUrl, units, unitSources)) return;
 
       if (failures.length) {
         const failedSegs = failures.reduce((s, f) => s + f.count, 0);

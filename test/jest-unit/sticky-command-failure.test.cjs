@@ -1317,4 +1317,234 @@ describe('sticky command failure is shown and reverted', () => {
     expect(logs[0].url).toBe('https://example.com/');
     expect(logs[0].title).toBe('Page A');
   });
+
+  function plainParagraph(env, text) {
+    const p = env.document.createElement('p');
+    p.textContent = text;
+    if (p.innerText == null) {
+      Object.defineProperty(p, 'innerText', {
+        configurable: true,
+        get() { return this.textContent; },
+      });
+    }
+    env.document.body.appendChild(p);
+    return p;
+  }
+
+  function batchSettings(env) {
+    env.chrome.storage.sync.get.mockImplementation(() => Promise.resolve({
+      maxUnitsPerBatch: 1,
+      maxConcurrentBatches: 1,
+      maxCharsPerBatch: 100000,
+      glossary: { enabled: false },
+    }));
+  }
+
+  test('replaceState between batches still finishes the page translation', async () => {
+    env = createEnv();
+    const first = plainParagraph(env, 'Paragraph one is long enough to translate.');
+    const second = plainParagraph(env, 'Paragraph two is long enough to translate.');
+    const pending = [];
+    env.chrome.runtime.sendMessage.mockImplementation((msg) => {
+      if (msg?.type === 'TRANSLATE_BATCH' || msg?.type === 'TRANSLATE_BATCH_GOOGLE') {
+        return new Promise((resolve) => {
+          pending.push((text) => resolve({
+            ok: true,
+            result: msg.payload.texts.map(() => text),
+            usage: { inputTokens: 1, outputTokens: 1, billedInputTokens: 1, billedCostUSD: 0 },
+          }));
+        });
+      }
+      return Promise.resolve({ ok: true });
+    });
+    batchSettings(env);
+    env.window.__SK.RESCAN_DELAYS_MS = [60_000, 60_000];
+
+    let active = [first, second];
+    env.window.__SK.collectParagraphs = () => active.map((el) => ({ kind: 'element', el }));
+
+    const gemini = env.window.__SK.translatePage({ slot: 1 });
+    const firstSent = await waitForCondition(() => pending.length === 1);
+    expect(firstSent).toBe(true);
+    env.window.history.replaceState({}, '', 'https://example.com/?page=2');
+    pending[0]('譯一');
+    const secondSent = await waitForCondition(() => pending.length === 2);
+    expect(secondSent).toBe(true);
+    pending[1]('譯二');
+    await gemini;
+    expect(first.textContent).toBe('譯一');
+    expect(second.textContent).toBe('譯二');
+    expect(env.shinkansen.getState().translated).toBe(true);
+
+    const googleFirst = plainParagraph(env, 'Google paragraph one is long enough.');
+    const googleSecond = plainParagraph(env, 'Google paragraph two is long enough.');
+    env.shinkansen.setTestState({ translated: false, stickyTranslate: false, stickySlot: null });
+    active = [googleFirst, googleSecond];
+    pending.length = 0;
+    const google = env.window.__SK.translatePageGoogle({ slot: 3 });
+    const googleStarted = await waitForCondition(() => pending.length >= 1);
+    expect(googleStarted).toBe(true);
+    env.window.history.replaceState({}, '', 'https://example.com/?page=3');
+    pending.splice(0).forEach((release) => release('G譯'));
+    await google;
+    expect(googleFirst.textContent).toContain('G譯');
+    expect(googleSecond.textContent).toContain('G譯');
+    expect(env.shinkansen.getState().translated).toBe(true);
+  });
+
+  test('an observer rescan does not translate a paragraph reused before the URL poll', async () => {
+    env = createEnv();
+    const p = plainParagraph(env, 'Hello world this is a long paragraph for testing purposes only.');
+    const extra = plainParagraph(env, 'A newly inserted paragraph that the observer should translate.');
+    extra.remove();
+    let phase = 'page';
+    let releaseRescan;
+    env.window.__SK.collectParagraphs = () => (
+      phase === 'page' ? [{ kind: 'element', el: p }] : [{ kind: 'element', el: extra }]
+    );
+    env.chrome.runtime.sendMessage.mockImplementation((msg) => {
+      if (msg?.type === 'TRANSLATE_BATCH') {
+        if (phase === 'page') return Promise.resolve({ ok: true, result: ['第一譯'], usage: {} });
+        return new Promise((resolve) => {
+          releaseRescan = () => resolve({ ok: true, result: ['不該注入'], usage: {} });
+        });
+      }
+      return Promise.resolve({ ok: true });
+    });
+    env.chrome.storage.sync.get.mockImplementation(() => Promise.resolve({}));
+    env.window.__SK.RESCAN_DELAYS_MS = [60_000, 60_000];
+    env.window.__SK.SPA_OBSERVER_DEBOUNCE_MS = 0;
+
+    await env.window.__SK.translatePage({ slot: 1 });
+    phase = 'rescan';
+    env.document.body.appendChild(extra);
+    const pending = await waitForCondition(() => typeof releaseRescan === 'function');
+    expect(pending).toBe(true);
+    env.setUrl('https://example.com/route-b');
+    extra.textContent = 'route B paragraph';
+    releaseRescan();
+    await new Promise(r => setImmediate(r));
+    expect(extra.textContent).toBe('route B paragraph');
+    expect(extra.hasAttribute('data-shinkansen-translated')).toBe(false);
+    env.window.__SK.cancelRescan();
+  });
+
+  test('a late-content rescan does not translate a paragraph reused before the URL poll', async () => {
+    env = createEnv();
+    const p = plainParagraph(env, 'Hello world this is a long paragraph for testing purposes only.');
+    const late = plainParagraph(env, 'Late content that the timer should translate.');
+    let phase = 'page';
+    let releaseRescan;
+    env.window.__SK.collectParagraphs = () => (
+      phase === 'page' ? [{ kind: 'element', el: p }] : [{ kind: 'element', el: late }]
+    );
+    env.chrome.runtime.sendMessage.mockImplementation((msg) => {
+      if (msg?.type === 'TRANSLATE_BATCH') {
+        if (phase === 'page') return Promise.resolve({ ok: true, result: ['第一譯'], usage: {} });
+        return new Promise((resolve) => {
+          releaseRescan = () => resolve({ ok: true, result: ['不該注入'], usage: {} });
+        });
+      }
+      return Promise.resolve({ ok: true });
+    });
+    env.chrome.storage.sync.get.mockImplementation(() => Promise.resolve({}));
+    env.window.__SK.RESCAN_DELAYS_MS = [0, 60_000];
+    env.window.__SK.SPA_OBSERVER_DEBOUNCE_MS = 60_000;
+
+    await env.window.__SK.translatePage({ slot: 1 });
+    phase = 'timer';
+    const pending = await waitForCondition(() => typeof releaseRescan === 'function');
+    expect(pending).toBe(true);
+    env.setUrl('https://example.com/route-c');
+    late.textContent = 'route C paragraph';
+    releaseRescan();
+    await new Promise(r => setImmediate(r));
+    expect(late.textContent).toBe('route C paragraph');
+    expect(late.hasAttribute('data-shinkansen-translated')).toBe(false);
+    env.window.__SK.cancelRescan();
+  });
+
+  test('rollback keeps a nested paragraph distinct from an earlier copy', async () => {
+    env = createEnv();
+    const earlier = plainParagraph(env, 'Same translated');
+    const div = env.document.createElement('div');
+    const nested = env.document.createElement('p');
+    nested.textContent = 'Nested English source';
+    div.appendChild(nested);
+    env.document.body.appendChild(div);
+    env.window.__SK.snapshotOnce(div);
+    env.window.__SK.snapshotOnce(nested);
+    nested.textContent = 'Same translated';
+    nested.setAttribute('data-shinkansen-translated', '1');
+    env.window.__SK.STATE.translatedHTML.set(nested, nested.innerHTML);
+    env.shinkansen.setTestState({ translated: true, stickyTranslate: true, stickySlot: 1 });
+
+    let clears = 0;
+    env.chrome.runtime.sendMessage.mockImplementation((msg) => {
+      if (msg?.type === 'STICKY_CLEAR') {
+        clears += 1;
+        return Promise.resolve(clears === 1
+          ? { ok: false, error: 'quota exceeded' }
+          : { ok: true });
+      }
+      return Promise.resolve({ ok: true });
+    });
+    const restore = () => new Promise((resolve) => {
+      env.window.addEventListener('shinkansen-debug-response', (e) => resolve(e.detail), { once: true });
+      restoreViaDebug(env);
+    });
+    await restore();
+    await restore();
+    expect(earlier.textContent).toBe('Same translated');
+    expect(div.querySelector('p').textContent).toBe('Nested English source');
+  });
+
+  test('discarded Gemini batches are still recorded against the translated page', async () => {
+    env = createEnv();
+    const first = plainParagraph(env, 'Paragraph one is long enough to translate.');
+    const second = plainParagraph(env, 'Paragraph two is long enough to translate.');
+    const logs = [];
+    const pending = [];
+    env.chrome.runtime.sendMessage.mockImplementation((msg) => {
+      if (msg?.type === 'LOG_USAGE') logs.push(msg.payload);
+      if (msg?.type === 'TRANSLATE_BATCH') {
+        return new Promise((resolve) => {
+          pending.push((tokens) => resolve({
+            ok: true,
+            result: ['譯文'],
+            usage: {
+              inputTokens: tokens,
+              outputTokens: 1,
+              billedInputTokens: tokens,
+              billedCostUSD: 0.01,
+            },
+          }));
+        });
+      }
+      return Promise.resolve({ ok: true });
+    });
+    batchSettings(env);
+    env.window.__SK.collectParagraphs = () => [first, second].map((el) => ({ kind: 'element', el }));
+    env.window.__SK.RESCAN_DELAYS_MS = [60_000, 60_000];
+    env.document.title = 'Page A';
+
+    const translating = env.window.__SK.translatePage({ slot: 1 });
+    const started = await waitForCondition(() => pending.length === 1);
+    expect(started).toBe(true);
+    pending[0](17);
+    const next = await waitForCondition(() => pending.length === 2);
+    expect(next).toBe(true);
+    env.setUrl('https://example.com/route-b');
+    second.textContent = 'route B paragraph';
+    pending[1](17);
+    await translating;
+    expect(second.textContent).toBe('route B paragraph');
+    expect(logs).toHaveLength(1);
+    expect(logs[0]).toMatchObject({
+      url: 'https://example.com/',
+      title: 'Page A',
+      inputTokens: 34,
+      billedInputTokens: 34,
+    });
+  });
 });
