@@ -189,6 +189,122 @@ test('an aborted page session does not replace the next session on either engine
   }
 });
 
+test('a delayed success from an aborted session does not overwrite the next translation', async () => {
+  const TEXT = 'Hello from the reused paragraph.';
+  for (const engine of ['google', 'gemini']) {
+    const messageType = engine === 'google' ? 'TRANSLATE_BATCH_GOOGLE' : 'TRANSLATE_BATCH';
+    const requests = [];
+    const toasts = [];
+    let releaseA;
+    const heldA = new Promise(resolve => { releaseA = resolve; });
+    const win = loadPage(
+      `<!DOCTYPE html><html lang="en"><body><article><p id="item">${TEXT}</p></article></body></html>`,
+    );
+    installBrowser(win, async (msg) => {
+      if (msg?.type !== messageType) return { ok: true };
+      const texts = [...(msg.payload?.texts || [])];
+      requests.push(texts);
+      if (requests.length === 1) {
+        const outcome = await heldA;
+        if (!outcome.ok) return { ok: false, error: outcome.error };
+        return {
+          ok: true,
+          result: outcome.result,
+          usage: { engine, chars: 4, cacheHits: 0, inputTokens: 1, outputTokens: 1 },
+        };
+      }
+      return {
+        ok: true,
+        result: texts.map(() => '乙的譯文'),
+        usage: { engine, chars: 4, cacheHits: 0, inputTokens: 1, outputTokens: 1 },
+      };
+    });
+
+    try {
+      prepareDom(win);
+      win.__SK.RESCAN_DELAYS_MS = [60_000, 60_000];
+      const originalToast = win.__SK.showToast;
+      win.__SK.showToast = function showToast(kind, msg, opts) {
+        toasts.push(String(msg));
+        return originalToast.call(this, kind, msg, opts);
+      };
+      const translate = engine === 'google'
+        ? () => win.__SK.translatePageGoogle()
+        : () => win.__SK.translatePage();
+      const first = translate();
+      await expect.poll(() => requests.length).toBe(1);
+
+      const state = win.__SK.STATE;
+      state.abortController.abort();
+      state.translating = false;
+      state.abortController = null;
+      win.__SK.clearSessionFailures();
+
+      const second = translate();
+      await second;
+      const paragraph = win.document.getElementById('item');
+      expect(paragraph.textContent).toBe('乙的譯文');
+      const toastsAfterB = toasts.length;
+
+      releaseA({ ok: true, result: ['舊的譯文'] });
+      await first;
+      expect(paragraph.textContent).toBe('乙的譯文');
+      expect(state.translated).toBe(true);
+      expect(toasts.slice(toastsAfterB).some(msg => /1 \/ 1/.test(msg))).toBe(false);
+    } finally {
+      releaseA({ ok: true, result: ['舊的譯文'] });
+      win.__SK?.cancelRescan?.();
+      win.__SK?.stopSpaObserver?.();
+      win.close();
+    }
+  }
+});
+
+test('an edit inside a failed fragment is sent after the scheduled rescans', async () => {
+  const EM = 'inside the emphasis';
+  const EDITED = 'changed emphasis wording';
+  const requests = [];
+  const win = loadPage(
+    `<!DOCTYPE html><html lang="en"><body>
+      <div id="host">Hello from the fragment start <em id="em">${EM}</em> and the trailing words.</div>
+    </body></html>`,
+  );
+  installBrowser(win, async (msg) => {
+    if (msg?.type !== 'TRANSLATE_BATCH_GOOGLE') return { ok: true };
+    const texts = [...(msg.payload?.texts || [])];
+    requests.push(texts);
+    if (texts.some(text => text.includes(EM) && !text.includes(EDITED))) {
+      return { ok: false, error: 'Google Translate segment count mismatch: expected 1, received 0' };
+    }
+    return {
+      ok: true,
+      result: texts.map(text => `譯:${text}`),
+      usage: { engine: 'google', chars: texts.join('').length, cacheHits: 0 },
+    };
+  });
+
+  try {
+    prepareDom(win);
+    win.__SK.RESCAN_DELAYS_MS = [0, 0];
+    win.__SK.SPA_OBSERVER_DEBOUNCE_MS = 0;
+    await win.__SK.translatePageGoogle();
+    expect(requests.some(texts => texts.some(text => text.includes(EM)))).toBe(true);
+    const beforeEdit = requests.length;
+
+    await flushMacrotask();
+    await flushMacrotask();
+    expect(requests).toHaveLength(beforeEdit);
+
+    win.document.getElementById('em').textContent = EDITED;
+    await expect.poll(() => requests.some(texts => texts.some(text => text.includes(EDITED)))).toBe(true);
+    expect(requests.filter(texts => texts.some(text => text.includes(EM) && !text.includes(EDITED)))).toHaveLength(1);
+  } finally {
+    win.__SK?.cancelRescan?.();
+    win.__SK?.stopSpaObserver?.();
+    win.close();
+  }
+});
+
 test('a rejected rescan from the previous session does not skip that paragraph after restart', async () => {
   const requests = [];
   let releaseSecond;

@@ -198,10 +198,33 @@
 
   // textContent 只換掉文字節點。失敗段落沒有 translated 標記，這次變動
   // 不會被「新增元素」的條件看到，排程重掃結束後新文字就再也不會送出。
+  function failedFragmentTextChanged(node) {
+    const ranges = STATE.sessionFailureRanges;
+    if (!ranges || !node) return false;
+    let el = node.nodeType === 1 ? node : node.parentElement;
+    while (el) {
+      const list = ranges.get(el);
+      if (list) {
+        for (const range of list) {
+          if (!SK.nodeInsideFailureRange(node, range)) continue;
+          const current = SK.unitRequestText({
+            kind: 'fragment',
+            startNode: range.startNode,
+            endNode: range.endNode,
+          });
+          if (current !== range.text) return true;
+        }
+      }
+      el = el.parentElement;
+    }
+    return false;
+  }
+
   function failedParagraphTextChanged(mutation) {
     const failed = STATE.sessionFailures;
     if (!failed) return false;
     if (mutation.type !== 'characterData' && mutation.type !== 'childList') return false;
+    if (failedFragmentTextChanged(mutation.target)) return true;
     let node = mutation.target;
     while (node) {
       if (failed.has(node)) {

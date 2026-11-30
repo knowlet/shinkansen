@@ -194,6 +194,7 @@
 
   SK.translateUnits = async function translateUnits(units, { onProgress, glossary, signal, modelOverride } = {}) {
     const failureSession = SK.STATE.sessionFailures;
+    const pageSession = STATE.pageTranslation;
     const total = units.length;
     const serialized = units.map(unit => {
       if (unit.kind === 'fragment') {
@@ -258,6 +259,7 @@
             setTimeout(() => reject(new Error(`批次逾時（${BATCH_TIMEOUT_MS / 1000}s）`)), BATCH_TIMEOUT_MS)
           ),
         ]);
+        if (!providerResponseIsCurrent(signal, failureSession, pageSession)) return;
         const elapsed = Date.now() - t0;
         const cacheHit = response?.usage?.cacheHits || 0;
         const apiCalls = job.texts.length - cacheHit;
@@ -324,6 +326,14 @@
 
   function pageTranslationIsCurrent(session) {
     return !!session && STATE.pageTranslation === session;
+  }
+
+  // 回應一回到就要看。等到整頁翻譯結束才查，這一批已經把 DOM 和進度寫進去了。
+  function providerResponseIsCurrent(signal, failureSession, pageSession) {
+    if (signal?.aborted) return false;
+    if (failureSession !== SK.STATE.sessionFailures) return false;
+    if (pageSession && STATE.pageTranslation !== pageSession) return false;
+    return true;
   }
 
   function endPageTranslation(session, controller) {
@@ -698,6 +708,7 @@
   // （通常 2-4 個，而非 10+），Google MT 不再被過多標記搞亂位置。
   SK.translateUnitsGoogle = async function translateUnitsGoogle(units, { onProgress, signal } = {}) {
     const failureSession = SK.STATE.sessionFailures;
+    const pageSession = STATE.pageTranslation;
     const total = units.length;
 
     // ── 序列化：只標 <a> 連結與 atomic 元素（footnote sup 等），其餘取純文字 ──
@@ -734,6 +745,7 @@
             setTimeout(() => reject(new Error('批次逾時（90s）')), BATCH_TIMEOUT_MS)
           ),
         ]);
+        if (!providerResponseIsCurrent(signal, failureSession, pageSession)) return;
         if (!response?.ok) throw new Error(response?.error || '未知錯誤');
         totalChars += response.usage?.chars || 0;
         const translations = response.result;

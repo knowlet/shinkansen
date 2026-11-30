@@ -38,6 +38,9 @@ if (window.__shinkansen_loaded) {
     // 這次翻譯失敗的段落。key 是 DOM 節點（弱引用，卸下的節點可被回收），
     // value 是該次請求送出的原文。session 一開始就換成新的 WeakMap。
     sessionFailures: new WeakMap(),
+    // fragment 失敗記在父元素上，範圍是 startNode..endNode。
+    // 只盯第一個節點會漏掉後面兄弟節點裡的文字修改。
+    sessionFailureRanges: new WeakMap(),
   };
 
   SK.failedUnitNode = function failedUnitNode(unit) {
@@ -67,11 +70,37 @@ if (window.__shinkansen_loaded) {
       const node = SK.failedUnitNode(list[i]);
       const text = texts?.[i];
       if (node && typeof text === 'string') session.set(node, text);
+      if (list[i]?.kind === 'fragment' && list[i].startNode && typeof text === 'string') {
+        const parent = list[i].startNode.parentNode;
+        if (!parent || parent.nodeType !== 1) continue;
+        let ranges = SK.STATE.sessionFailureRanges.get(parent);
+        if (!ranges) {
+          ranges = [];
+          SK.STATE.sessionFailureRanges.set(parent, ranges);
+        }
+        ranges.push({
+          startNode: list[i].startNode,
+          endNode: list[i].endNode || list[i].startNode,
+          text,
+        });
+      }
     }
   };
 
   SK.clearSessionFailures = function clearSessionFailures() {
     SK.STATE.sessionFailures = new WeakMap();
+    SK.STATE.sessionFailureRanges = new WeakMap();
+  };
+
+  SK.nodeInsideFailureRange = function nodeInsideFailureRange(node, range) {
+    if (!node || !range?.startNode) return false;
+    let cur = range.startNode;
+    while (cur) {
+      if (cur === node || (cur.nodeType === 1 && cur.contains(node))) return true;
+      if (cur === range.endNode) break;
+      cur = cur.nextSibling;
+    }
+    return false;
   };
 
   SK.excludeSessionFailures = function excludeSessionFailures(units) {
