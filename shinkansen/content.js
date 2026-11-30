@@ -400,6 +400,8 @@
     const abortSignal = abortController.signal;
 
     let units = SK.collectParagraphs();
+    const pageUrl = location.href;
+    const pageTitle = document.title;
     if (units.length === 0) {
       SK.showToast('error', '找不到可翻譯的內容', { autoHideMs: 3000 });
       STATE.translating = false;
@@ -535,6 +537,9 @@
         glossary,
         signal: abortSignal,
         modelOverride: options.modelOverride || null,
+        // The navigation poll has not run yet. A reused paragraph on the new
+        // URL must not receive this route's translation.
+        beforeInject: () => location.href === pageUrl,
         onProgress: (d, t, mismatch) => SK.showToast('loading', `${labelPrefix}翻譯中… ${d} / ${t}`, {
           progress: d / t,
           mismatch: !!mismatch,
@@ -557,6 +562,27 @@
         SK.showToast('success', '已取消翻譯', { progress: 1, stopTimer: true, autoHideMs: 2000 });
         return;
       }
+
+      if (done > 0) {
+        browser.runtime.sendMessage({
+          type: 'LOG_USAGE',
+          payload: {
+            url: pageUrl,
+            title: pageTitle,
+            inputTokens: pageUsage.inputTokens,
+            outputTokens: pageUsage.outputTokens,
+            cachedTokens: pageUsage.cachedTokens,
+            billedInputTokens: pageUsage.billedInputTokens,
+            billedCostUSD: pageUsage.billedCostUSD,
+            segments: total,
+            cacheHits: pageUsage.cacheHits,
+            durationMs: Date.now() - translateStartTime,
+            timestamp: Date.now(),
+          },
+        }).catch(() => {});
+      }
+
+      if (location.href !== pageUrl) return;
 
       if (failures.length) {
         const failedSegs = failures.reduce((s, f) => s + f.count, 0);
@@ -618,26 +644,6 @@
           stopTimer: true,
           detail,
         });
-      }
-
-      // 記錄用量到 IndexedDB
-      if (done > 0) {
-        browser.runtime.sendMessage({
-          type: 'LOG_USAGE',
-          payload: {
-            url: location.href,
-            title: document.title,
-            inputTokens: pageUsage.inputTokens,
-            outputTokens: pageUsage.outputTokens,
-            cachedTokens: pageUsage.cachedTokens,
-            billedInputTokens: pageUsage.billedInputTokens,
-            billedCostUSD: pageUsage.billedCostUSD,
-            segments: total,
-            cacheHits: pageUsage.cacheHits,
-            durationMs: Date.now() - translateStartTime,
-            timestamp: Date.now(),
-          },
-        }).catch(() => {});
       }
 
       if (rpdWarning) {
@@ -803,18 +809,39 @@
     };
   }
 
+  function liveNodeAfterRollback(item, claimed) {
+    if (item.el.isConnected && !claimed.has(item.el)) return item.el;
+    const tag = item.el.tagName;
+    if (!tag) return null;
+    const candidates = item.el.ownerDocument.getElementsByTagName(tag);
+    for (const candidate of candidates) {
+      if (!candidate.isConnected || claimed.has(candidate)) continue;
+      if (candidate.innerHTML === item.html) return candidate;
+    }
+    return null;
+  }
+
   function applyStickySurface(snapshot) {
     STATE.originalHTML.clear();
     STATE.translatedHTML.clear();
     for (const item of snapshot.elements) {
+      if (!item.el.isConnected) continue;
       item.el.innerHTML = item.html;
-      if (item.translatedAttr == null) item.el.removeAttribute('data-shinkansen-translated');
-      else item.el.setAttribute('data-shinkansen-translated', item.translatedAttr);
-      if (item.editable == null) item.el.removeAttribute('contenteditable');
-      else item.el.setAttribute('contenteditable', item.editable);
-      item.el.classList.toggle('shinkansen-editable', item.editableClass);
-      if (item.hasOriginalHTML) STATE.originalHTML.set(item.el, item.originalHTML);
-      if (item.hasTranslatedHTML) STATE.translatedHTML.set(item.el, item.translatedHTML);
+    }
+    // A parent's innerHTML rebuilds its children. Maps must follow the live
+    // nodes, or the content guard keeps repairing a detached paragraph.
+    const claimed = new Set();
+    for (const item of snapshot.elements) {
+      const live = liveNodeAfterRollback(item, claimed);
+      if (!live) continue;
+      claimed.add(live);
+      if (item.translatedAttr == null) live.removeAttribute('data-shinkansen-translated');
+      else live.setAttribute('data-shinkansen-translated', item.translatedAttr);
+      if (item.editable == null) live.removeAttribute('contenteditable');
+      else live.setAttribute('contenteditable', item.editable);
+      live.classList.toggle('shinkansen-editable', item.editableClass);
+      if (item.hasOriginalHTML) STATE.originalHTML.set(live, item.originalHTML);
+      if (item.hasTranslatedHTML) STATE.translatedHTML.set(live, item.translatedHTML);
     }
     STATE.translated = snapshot.translated;
     STATE.translatedBy = snapshot.translatedBy;
@@ -875,7 +902,11 @@
         STATE.stickyTranslate = committedSticky.stickyTranslate;
         STATE.stickySlot = committedSticky.stickySlot;
       }
-      return { ok: false, stale: true, error: cleared.ok ? 'superseded' : cleared.error };
+      return {
+        ok: cleared.ok,
+        stale: true,
+        error: cleared.ok ? undefined : cleared.error,
+      };
     }
     if (!cleared.ok) {
       applyStickySurface(snapshot);
@@ -908,7 +939,7 @@
   // <a> 連結（【N】/【/N】）與 atomic 元素（【*N】），其餘 span/b/i/abbr 直接取文字。
   // 相比 v1.4.1 的 serializeWithPlaceholders+⟦→【 轉換，本版大幅減少標記數量
   // （通常 2-4 個，而非 10+），Google MT 不再被過多標記搞亂位置。
-  SK.translateUnitsGoogle = async function translateUnitsGoogle(units, { onProgress, signal } = {}) {
+  SK.translateUnitsGoogle = async function translateUnitsGoogle(units, { onProgress, signal, beforeInject } = {}) {
     const total = units.length;
 
     // ── 序列化：只標 <a> 連結與 atomic 元素（footnote sup 等），其餘取純文字 ──
@@ -946,7 +977,7 @@
           ),
         ]);
         if (!response?.ok) throw new Error(response?.error || '未知錯誤');
-        if (signal?.aborted) return;
+        if (signal?.aborted || (beforeInject && beforeInject() === false)) return;
         totalChars += response.usage?.chars || 0;
         const translations = response.result;
         translations.forEach((tr, j) => {
@@ -1004,7 +1035,7 @@
     // 畫面已被清掉、錯誤被當成過期命令丟掉，Google 翻譯仍會開始。
     if (STATE.translated) {
       const restored = await restorePage();
-      if (!restored?.ok) return;
+      if (!restored?.ok || restored.stale) return;
     }
 
     // 繁中偵測（與 Gemini 相同邏輯）。設定讀取會讓出執行權，兩個同時進來的
@@ -1036,6 +1067,7 @@
     }
 
     let units = SK.collectParagraphs();
+    const pageUrl = location.href;
     if (units.length === 0) {
       SK.showToast('error', '找不到可翻譯的內容', { autoHideMs: 3000 });
       STATE.translating = false;
@@ -1061,6 +1093,7 @@
     try {
       const { done, failures, chars } = await SK.translateUnitsGoogle(units, {
         signal: abortSignal,
+        beforeInject: () => location.href === pageUrl,
         onProgress: (d, t) => SK.showToast('loading', `${labelPrefix}Google 翻譯中… ${d} / ${t}`, {
           progress: d / t,
         }),
@@ -1079,6 +1112,8 @@
         SK.showToast('success', '已取消翻譯', { progress: 1, stopTimer: true, autoHideMs: 2000 });
         return;
       }
+
+      if (location.href !== pageUrl) return;
 
       if (failures.length) {
         const failedSegs = failures.reduce((s, f) => s + f.count, 0);
@@ -1167,7 +1202,9 @@
   // v1.4.12: 依 preset slot 觸發對應 engine + model 翻譯。
   // 行為：閒置 → 啟動對應 preset；翻譯中 → abort；已翻譯 → restorePage（任一 slot）。
   async function handleTranslatePreset(slot) {
+    const requestedUrl = location.href;
     const priorRestore = await settlePendingRestore();
+    if (location.href !== requestedUrl) return;
     if (priorRestore && priorRestore.ok === false) return;
     // 已翻譯：任意 preset 快速鍵皆取消翻譯（統一還原）
     if (STATE.translated) {

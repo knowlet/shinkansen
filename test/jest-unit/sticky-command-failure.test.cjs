@@ -1123,4 +1123,198 @@ describe('sticky command failure is shown and reverted', () => {
     await new Promise(r => setImmediate(r));
     expect(batches).toBe(2);
   });
+
+  function exposeInnerText(el) {
+    if (el.innerText == null) {
+      Object.defineProperty(el, 'innerText', {
+        configurable: true,
+        get() { return this.textContent; },
+      });
+    }
+  }
+
+  test('a Gemini batch does not translate a paragraph reused before navigation is detected', async () => {
+    env = createEnv();
+    const p = addParagraph(env);
+    exposeInnerText(p);
+    let releaseBatch;
+    env.window.__SK.collectParagraphs = () => [{ kind: 'element', el: p }];
+    env.chrome.runtime.sendMessage.mockImplementation((msg) => {
+      if (msg?.type === 'TRANSLATE_BATCH') {
+        return new Promise((resolve) => {
+          releaseBatch = () => resolve({ ok: true, result: ['A 的譯文'], usage: {} });
+        });
+      }
+      return Promise.resolve({ ok: true });
+    });
+    env.chrome.storage.sync.get.mockImplementation(() => Promise.resolve({}));
+    env.window.__SK.RESCAN_DELAYS_MS = [60_000, 60_000];
+
+    const first = env.window.__SK.translatePage({ slot: 1 });
+    const started = await waitForCondition(() => typeof releaseBatch === 'function');
+    expect(started).toBe(true);
+
+    env.setUrl('https://example.com/route-b');
+    p.textContent = 'route B paragraph';
+    exposeInnerText(p);
+    releaseBatch();
+    await first;
+    expect(p.textContent).toBe('route B paragraph');
+    expect(p.hasAttribute('data-shinkansen-translated')).toBe(false);
+    expect(env.shinkansen.getState().translated).toBe(false);
+  });
+
+  test('a Google batch does not translate a paragraph reused before navigation is detected', async () => {
+    env = createEnv();
+    const p = addParagraph(env);
+    let releaseBatch;
+    env.window.__SK.collectParagraphs = () => [{ kind: 'element', el: p }];
+    env.chrome.runtime.sendMessage.mockImplementation((msg) => {
+      if (msg?.type === 'TRANSLATE_BATCH_GOOGLE') {
+        return new Promise((resolve) => {
+          releaseBatch = () => resolve({ ok: true, result: ['A 的譯文'], usage: { chars: 4 } });
+        });
+      }
+      return Promise.resolve({ ok: true });
+    });
+    env.chrome.storage.sync.get.mockImplementation(() => Promise.resolve({}));
+    env.window.__SK.RESCAN_DELAYS_MS = [60_000, 60_000];
+
+    const first = env.window.__SK.translatePageGoogle({ slot: 3 });
+    const started = await waitForCondition(() => typeof releaseBatch === 'function');
+    expect(started).toBe(true);
+
+    env.setUrl('https://example.com/route-b-google');
+    p.textContent = 'route B paragraph';
+    releaseBatch();
+    await first;
+    expect(p.textContent).toBe('route B paragraph');
+    expect(p.hasAttribute('data-shinkansen-translated')).toBe(false);
+    expect(env.shinkansen.getState().translated).toBe(false);
+  });
+
+  test('a preset requested during a successful clear still translates the new route', async () => {
+    env = createEnv();
+    const p = addParagraph(env);
+    env.shinkansen.testInject(p, '舊路由的譯文');
+    env.shinkansen.setTestState({
+      translated: true, stickyTranslate: true, stickySlot: 2,
+    });
+    let finishClear;
+    env.chrome.runtime.sendMessage.mockImplementation((msg) => {
+      if (msg?.type === 'STICKY_CLEAR') {
+        return new Promise((resolve) => {
+          finishClear = () => resolve({ ok: true });
+        });
+      }
+      return Promise.resolve({ ok: true });
+    });
+    env.chrome.storage.sync.get.mockImplementation(() => Promise.resolve({}));
+    let googleCalls = 0;
+    env.window.__SK.translatePageGoogle = () => { googleCalls += 1; };
+
+    restoreViaDebug(env);
+    const clearPending = await waitForCondition(() => typeof finishClear === 'function');
+    expect(clearPending).toBe(true);
+
+    env.setUrl('https://example.com/route-b');
+    p.textContent = 'route B paragraph';
+    const preset = env.window.__SK.handleTranslatePreset(3);
+    finishClear();
+    await preset;
+    expect(googleCalls).toBe(1);
+  });
+
+  test('a failed clear keeps the nested paragraph in the content guard map', async () => {
+    env = createEnv();
+    const div = env.document.createElement('div');
+    const p = env.document.createElement('p');
+    p.textContent = 'Nested original paragraph text that is long enough.';
+    div.appendChild(env.document.createTextNode('Container intro that is also long enough. '));
+    div.appendChild(p);
+    env.document.body.appendChild(div);
+    env.window.__SK.snapshotOnce(div);
+    env.window.__SK.snapshotOnce(p);
+    p.textContent = '巢狀譯文';
+    p.setAttribute('data-shinkansen-translated', '1');
+    env.window.__SK.STATE.translatedHTML.set(p, p.innerHTML);
+    env.shinkansen.setTestState({
+      translated: true, stickyTranslate: true, stickySlot: 1,
+    });
+
+    p.textContent = 'site overwrite';
+    expect(env.shinkansen.testRunContentGuard()).toBe(1);
+    expect(p.textContent).toBe('巢狀譯文');
+
+    env.chrome.runtime.sendMessage.mockImplementation((msg) => {
+      if (msg?.type === 'STICKY_CLEAR') return Promise.resolve({ ok: false, error: 'quota exceeded' });
+      return Promise.resolve({ ok: true });
+    });
+    let restoreResult;
+    env.window.addEventListener('shinkansen-debug-response', (e) => {
+      restoreResult = e.detail;
+    });
+    restoreViaDebug(env);
+    const settled = await waitForCondition(() => restoreResult != null);
+    expect(settled).toBe(true);
+
+    const visible = div.querySelector('p');
+    expect(visible).toBeTruthy();
+    expect(env.window.__SK.STATE.translatedHTML.has(visible)).toBe(true);
+    visible.textContent = 'next overwrite';
+    expect(env.shinkansen.testRunContentGuard()).toBe(1);
+    expect(div.querySelector('p').textContent).toBe('巢狀譯文');
+  });
+
+  test('Gemini usage is recorded for the translated page before sticky save', async () => {
+    env = createEnv();
+    const p = addParagraph(env);
+    env.document.title = 'Page A';
+    env.window.__SK.collectParagraphs = () => [{ kind: 'element', el: p }];
+    env.window.__SK.translateUnits = async () => ({
+      done: 1,
+      failures: [],
+      rpdWarning: false,
+      pageUsage: {
+        inputTokens: 17,
+        outputTokens: 2,
+        cachedTokens: 0,
+        billedInputTokens: 17,
+        billedCostUSD: 0.01,
+        costUSD: 0.01,
+        cacheHits: 0,
+      },
+    });
+    const logs = [];
+    let finishSet;
+    env.chrome.runtime.sendMessage.mockImplementation((msg) => {
+      if (msg?.type === 'LOG_USAGE') logs.push(msg.payload);
+      if (msg?.type === 'STICKY_SET') {
+        return new Promise((resolve) => {
+          finishSet = () => resolve({ ok: true });
+        });
+      }
+      return Promise.resolve({ ok: true });
+    });
+    env.chrome.storage.sync.get.mockImplementation(() => Promise.resolve({}));
+    env.window.__SK.RESCAN_DELAYS_MS = [60_000, 60_000];
+
+    const first = env.window.__SK.translatePage({ slot: 1 });
+    const setPending = await waitForCondition(() => typeof finishSet === 'function');
+    expect(setPending).toBe(true);
+    expect(logs).toHaveLength(1);
+    expect(logs[0]).toMatchObject({
+      url: 'https://example.com/',
+      title: 'Page A',
+      inputTokens: 17,
+    });
+
+    env.setUrl('https://example.com/route-b');
+    env.document.title = 'Page B';
+    finishSet();
+    await first;
+    expect(logs).toHaveLength(1);
+    expect(logs[0].url).toBe('https://example.com/');
+    expect(logs[0].title).toBe('Page A');
+  });
 });
