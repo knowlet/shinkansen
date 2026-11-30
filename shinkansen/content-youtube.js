@@ -302,7 +302,6 @@
   function parseJson3(text) {
     const json = JSON.parse(text);
     const segments = [];
-    const seen = new Set();
     let groupCounter = 0;
     for (const ev of (json.events || [])) {
       if (!ev.segs) continue;
@@ -310,11 +309,11 @@
       // YouTube 以 \n 分隔同一 event 內的多行歌詞；DOM 每行獨立渲染為一個 .ytp-caption-segment
       // 拆行後分別建立條目，確保 normText 與 DOM 字幕對齊，避免落入 on-the-fly
       // preserveLineBreaks 開啟時，同一 event 的多行共用 groupId，供整組送翻
+      // 同一行字在別的時間再出現要留著。這裡若用全文去重，群組裡的第二行會吃掉
+      // 後來單獨的同一句，那個 cue 就不會再被送翻。
       const lines = full.split('\n').map(l => l.trim()).filter(Boolean);
       const groupId = lines.length > 1 ? groupCounter++ : null;
       for (const line of lines) {
-        if (seen.has(line)) continue;
-        seen.add(line);
         segments.push({ text: line, normText: normText(line), startMs: ev.tStartMs || 0, groupId });
       }
     }
@@ -327,11 +326,9 @@
     const doc = new DOMParser().parseFromString(text, 'text/xml');
     const els = doc.querySelectorAll('text, p');
     const segments = [];
-    const seen = new Set();
     for (const el of els) {
       const t = el.textContent.replace(/\n/g, ' ').replace(/\s+/g, ' ').trim();
-      if (!t || seen.has(t)) continue;
-      seen.add(t);
+      if (!t) continue;
       const begin = el.getAttribute('begin') || '0';
       const startMs = begin.includes(':') ? parseTimeToMs(begin) : parseInt(begin, 10) || 0;
       segments.push({ text: t, normText: normText(t), startMs });
@@ -415,10 +412,19 @@
   //   翻完後第一個 key 存完整合併譯文，其餘 key 存空字串讓 DOM segment 視覺消失
 
   function buildTranslationUnits(segs, preserve) {
-    if (!preserve) {
-      return segs.map(s => ({ text: s.text, keys: [s.normText] }));
-    }
     const units = [];
+    const seenUnits = new Set();
+    const pushUnit = (unit) => {
+      // 去重的是整組翻譯單位，不是單位裡的某一行。
+      const id = unit.keys.join('\n');
+      if (seenUnits.has(id)) return;
+      seenUnits.add(id);
+      units.push(unit);
+    };
+    if (!preserve) {
+      for (const seg of segs) pushUnit({ text: seg.text, keys: [seg.normText] });
+      return units;
+    }
     let i = 0;
     while (i < segs.length) {
       const seg = segs[i];
@@ -430,10 +436,10 @@
           group.push(segs[j]);
           j++;
         }
-        units.push({ text: group.map(s => s.text).join(' '), keys: group.map(s => s.normText) });
+        pushUnit({ text: group.map(s => s.text).join(' '), keys: group.map(s => s.normText) });
         i = j;
       } else {
-        units.push({ text: seg.text, keys: [seg.normText] });
+        pushUnit({ text: seg.text, keys: [seg.normText] });
         i++;
       }
     }
@@ -450,6 +456,10 @@
     const session = activeTranslationSession;
     if (!session) return;
     session.retired = true;
+    if (session.flushTimer) {
+      clearTimeout(session.flushTimer);
+      session.flushTimer = null;
+    }
     activeTranslationSession = null;
   }
 
@@ -462,9 +472,13 @@
       inFlight: new Map(),
       translatingWindows: new Set(),
       completedUnits: new Set(),
+      pendingQueue: new Map(),
+      flushing: false,
+      flushTimer: null,
     };
     activeTranslationSession = session;
     SK.YT.translatingWindows = session.translatingWindows;
+    SK.YT.pendingQueue = session.pendingQueue;
     SK.YT.groupDisplays = new Map();
     return session;
   }
@@ -561,6 +575,12 @@
     return { ready, deferred };
   }
 
+  // «N» 是 Gemini 多段序號。只剩這個標記、或空白，都不是這句的譯文。
+  function subtitleTranslationText(raw) {
+    if (typeof raw !== 'string') return '';
+    return raw.trim().replace(/^«\d+»\s*/, '').trim();
+  }
+
   function storeUnitTranslation(session, unit, rawTrans) {
     if (!sessionIsCurrent(session)) return;
     const YT = SK.YT;
@@ -641,7 +661,11 @@
           if (!res?.ok) throw new Error(res?.error || '翻譯失敗');
           _logWindowUsage(still.length, res.usage);
           for (let j = 0; j < still.length; j++) {
-            storeUnitTranslation(session, still[j], res.result[j] || still[j].text);
+            const translated = subtitleTranslationText(res.result?.[j]);
+            // 有原文卻沒有譯文時不要拿原文充數。那樣會把單位標成完成，
+            // 視窗寫進 translatedWindows，seek 回來也不會再送。
+            if (!translated && (still[j].text || '').trim()) continue;
+            storeUnitTranslation(session, still[j], translated);
           }
           const domSegs = document.querySelectorAll('.ytp-caption-segment');
           domSegs.forEach(replaceSegmentEl);
@@ -958,11 +982,8 @@
       }
     }
     if (SK.YT.captionMap.has(key)) return SK.YT.captionMap.get(key);
-    if (displays && visible.length === 1 && visible[0] === key) {
-      for (const group of displays.values()) {
-        if (group.keys[0] === key && group.keys.length > 1) return group.lines[0];
-      }
-    }
+    // 畫面上只有一行時，不用更早那個群組的合併譯文。
+    // 那一行要等自己的譯文回來；先寫上中文的話，之後的替換會被 CJK 判斷跳過。
     return undefined;
   }
 
@@ -1018,19 +1039,31 @@
         rawSegCount: SK.YT.rawSegments.length,
       });
     }
-    if (!SK.YT.pendingQueue.has(key)) SK.YT.pendingQueue.set(key, []);
-    SK.YT.pendingQueue.get(key).push(el);
-    clearTimeout(SK.YT.batchTimer);
-    SK.YT.batchTimer = setTimeout(flushOnTheFly, 300);
+    const session = activeTranslationSession;
+    if (!sessionIsCurrent(session)) return;
+    if (!session.pendingQueue.has(key)) session.pendingQueue.set(key, []);
+    session.pendingQueue.get(key).push(el);
+    scheduleOnTheFlyFlush(session);
   }
 
-  async function flushOnTheFly() {
-    const YT = SK.YT;
-    if (YT.pendingQueue.size === 0 || YT.flushing) return;
-    YT.flushing = true;
+  function scheduleOnTheFlyFlush(session, delayMs) {
+    if (!sessionIsCurrent(session)) return;
+    if (session.flushTimer) clearTimeout(session.flushTimer);
+    session.flushTimer = setTimeout(() => {
+      session.flushTimer = null;
+      flushOnTheFly(session);
+    }, delayMs == null ? 300 : delayMs);
+  }
 
-    const queue = new Map(YT.pendingQueue);
-    YT.pendingQueue.clear();
+  async function flushOnTheFly(session) {
+    const YT = SK.YT;
+    if (!session) session = activeTranslationSession;
+    if (!sessionIsCurrent(session)) return;
+    if (session.pendingQueue.size === 0 || session.flushing) return;
+    session.flushing = true;
+
+    const queue = new Map(session.pendingQueue);
+    session.pendingQueue.clear();
     const texts = Array.from(queue.keys());
 
     if (YT.config?.debugToast) {
@@ -1045,13 +1078,16 @@
         type: 'TRANSLATE_SUBTITLE_BATCH',
         payload: { texts, glossary: null },
       });
+      if (!sessionIsCurrent(session)) return;
       if (!res?.ok) throw new Error(res?.error || '翻譯失敗');
       // v1.2.39: 累積並記錄 on-the-fly 批次用量
       _logWindowUsage(texts.length, res.usage);
 
       for (let i = 0; i < texts.length; i++) {
+        if (!sessionIsCurrent(session)) return;
         const key = texts[i];
-        const trans = res.result[i] || texts[i];
+        const trans = subtitleTranslationText(res.result?.[i]);
+        if (!trans) continue;
         YT.captionMap.set(key, trans);
         for (const el of (queue.get(key) || [])) {
           if (document.contains(el) && normText(el.textContent) === key) {
@@ -1061,10 +1097,13 @@
       }
     } catch (err) {
       SK.sendLog('warn', 'youtube', 'on-the-fly flush error', { error: err.message });
+    } finally {
+      session.flushing = false;
     }
 
-    YT.flushing = false;
-    if (YT.pendingQueue.size > 0) setTimeout(flushOnTheFly, 100);
+    if (sessionIsCurrent(session) && session.pendingQueue.size > 0) {
+      scheduleOnTheFlyFlush(session, 100);
+    }
   }
 
   function startCaptionObserver() {
