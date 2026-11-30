@@ -757,4 +757,152 @@ describe('sticky command failure is shown and reverted', () => {
       stickyTranslate: true, stickySlot: 2,
     });
   });
+
+  test('SPA navigation during a successful clear does not reapply the old preset', async () => {
+    env = createEnv();
+    const p = addParagraph(env);
+    env.shinkansen.testInject(p, '舊路由的譯文');
+    env.shinkansen.setTestState({
+      translated: true, stickyTranslate: true, stickySlot: 2,
+    });
+    let finishClear;
+    env.chrome.runtime.sendMessage.mockImplementation((msg) => {
+      if (msg?.type === 'STICKY_CLEAR') {
+        return new Promise((resolve) => {
+          finishClear = () => resolve({ ok: true });
+        });
+      }
+      return Promise.resolve({ ok: true });
+    });
+    const presetCalls = [];
+    env.window.__SK.handleTranslatePreset = (slot) => { presetCalls.push(slot); };
+    env.window.__SK.SPA_NAV_SETTLE_MS = 0;
+    let autoChecked = false;
+    env.chrome.storage.sync.get.mockImplementation((key) => {
+      if (key === 'autoTranslate') autoChecked = true;
+      return Promise.resolve({});
+    });
+
+    restoreViaDebug(env);
+    const clearPending = await waitForCondition(() => typeof finishClear === 'function');
+    expect(clearPending).toBe(true);
+
+    env.window.history.pushState({}, '', 'https://example.com/cleared');
+    finishClear();
+    const decided = await waitForCondition(() => autoChecked || presetCalls.length > 0);
+    expect(decided).toBe(true);
+    expect(presetCalls).toEqual([]);
+    expect(env.shinkansen.getState()).toMatchObject({
+      stickyTranslate: false, stickySlot: null,
+    });
+    expect(p.textContent).toContain('Hello world');
+  });
+
+  test('a finished Gemini translation does not clear a translation the next route started', async () => {
+    env = createEnv();
+    const p = addParagraph(env);
+    let translateCalls = 0;
+    let releaseSet;
+    let releaseSecond;
+    env.window.__SK.collectParagraphs = () => [{ kind: 'element', el: p }];
+    env.window.__SK.translateUnits = () => {
+      translateCalls += 1;
+      if (translateCalls === 1) {
+        return Promise.resolve({ done: 1, failures: [], pageUsage, rpdWarning: false });
+      }
+      return new Promise((resolve) => {
+        releaseSecond = () => resolve({ done: 1, failures: [], pageUsage, rpdWarning: false });
+      });
+    };
+    env.chrome.runtime.sendMessage.mockImplementation((msg) => {
+      if (msg?.type === 'STICKY_SET') {
+        return new Promise((resolve) => {
+          releaseSet = () => resolve({ ok: true });
+        });
+      }
+      return Promise.resolve({ ok: true });
+    });
+    env.chrome.storage.sync.get.mockImplementation(() => Promise.resolve({}));
+    env.window.__SK.SPA_NAV_SETTLE_MS = 0;
+    env.window.__SK.RESCAN_DELAYS_MS = [60_000, 60_000];
+
+    const first = env.window.__SK.translatePage({ slot: 1 });
+    const setPending = await waitForCondition(() => typeof releaseSet === 'function');
+    expect(setPending).toBe(true);
+    expect(env.window.__SK.STATE.translating).toBe(true);
+
+    env.window.history.pushState({}, '', 'https://example.com/next');
+    const restarted = await waitForCondition(() => (
+      translateCalls === 2 && env.window.__SK.STATE.translating
+    ));
+    expect(restarted).toBe(true);
+    const active = env.window.__SK.STATE.abortController;
+    expect(active).toBeTruthy();
+
+    releaseSet();
+    await first;
+    expect(env.window.__SK.STATE.translating).toBe(true);
+    expect(env.window.__SK.STATE.abortController).toBe(active);
+
+    const callsAtShortcut = translateCalls;
+    env.window.__SK.handleTranslatePreset(1);
+    const aborted = await waitForCondition(() => active.signal.aborted);
+    expect(aborted).toBe(true);
+    expect(translateCalls).toBe(callsAtShortcut);
+    releaseSecond();
+  });
+
+  test('a finished Google translation does not clear a translation the next route started', async () => {
+    env = createEnv();
+    const p = addParagraph(env);
+    let translateCalls = 0;
+    let releaseSet;
+    let releaseSecond;
+    env.window.__SK.collectParagraphs = () => [{ kind: 'element', el: p }];
+    env.window.__SK.translateUnitsGoogle = () => {
+      translateCalls += 1;
+      if (translateCalls === 1) {
+        return Promise.resolve({ done: 1, failures: [], chars: 12 });
+      }
+      return new Promise((resolve) => {
+        releaseSecond = () => resolve({ done: 1, failures: [], chars: 12 });
+      });
+    };
+    env.chrome.runtime.sendMessage.mockImplementation((msg) => {
+      if (msg?.type === 'STICKY_SET') {
+        return new Promise((resolve) => {
+          releaseSet = () => resolve({ ok: true });
+        });
+      }
+      return Promise.resolve({ ok: true });
+    });
+    env.chrome.storage.sync.get.mockImplementation(() => Promise.resolve({}));
+    env.window.__SK.SPA_NAV_SETTLE_MS = 0;
+    env.window.__SK.RESCAN_DELAYS_MS = [60_000, 60_000];
+
+    const first = env.window.__SK.translatePageGoogle({ slot: 3 });
+    const setPending = await waitForCondition(() => typeof releaseSet === 'function');
+    expect(setPending).toBe(true);
+    expect(env.window.__SK.STATE.translating).toBe(true);
+
+    env.window.history.pushState({}, '', 'https://example.com/google-next');
+    const restarted = await waitForCondition(() => (
+      translateCalls === 2 && env.window.__SK.STATE.translating
+    ));
+    expect(restarted).toBe(true);
+    const active = env.window.__SK.STATE.abortController;
+    expect(active).toBeTruthy();
+
+    releaseSet();
+    await first;
+    expect(env.window.__SK.STATE.translating).toBe(true);
+    expect(env.window.__SK.STATE.abortController).toBe(active);
+
+    const callsAtShortcut = translateCalls;
+    env.window.__SK.handleTranslatePreset(3);
+    const aborted = await waitForCondition(() => active.signal.aborted);
+    expect(aborted).toBe(true);
+    expect(translateCalls).toBe(callsAtShortcut);
+    releaseSecond();
+  });
 });

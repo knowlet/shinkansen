@@ -66,13 +66,21 @@
     const newUrl = location.href;
     if (newUrl === spaLastUrl) return;
     spaLastUrl = newUrl;
-    const wasSticky = STATE.stickyTranslate;
-    const prevSlot = STATE.stickySlot;  // v1.4.12: 記錄續翻用的 preset slot
+    // A restore may be waiting on STICKY_CLEAR. The route epoch only stops
+    // that restore from painting the old DOM; the clear result still decides
+    // whether this route keeps the saved slot.
+    const restoreInFlight = typeof SK.settlePendingRestore === 'function'
+      ? SK.settlePendingRestore()
+      : null;
     resetForSpaNavigation();
 
-    await new Promise(r => setTimeout(r, SK.SPA_NAV_SETTLE_MS));
+    await Promise.all([
+      new Promise(r => setTimeout(r, SK.SPA_NAV_SETTLE_MS)),
+      restoreInFlight,
+    ]);
 
-    if (wasSticky) {
+    if (STATE.stickyTranslate) {
+      const prevSlot = STATE.stickySlot;
       // v1.4.12: 上次若由 preset 快速鍵觸發就按同 slot 續翻，保留 engine+model；
       // 舊路徑（例如 autoTranslate 白名單）stickySlot 為 null，fallback 舊行為
       if (prevSlot != null && typeof SK.handleTranslatePreset === 'function') {

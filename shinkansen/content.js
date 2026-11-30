@@ -394,9 +394,10 @@
 
     STATE.translating = true;
     stickyUiEpoch += 1;
-    STATE.abortController = new AbortController();
+    const abortController = new AbortController();
+    STATE.abortController = abortController;
     const translateStartTime = Date.now();
-    const abortSignal = STATE.abortController.signal;
+    const abortSignal = abortController.signal;
 
     let units = SK.collectParagraphs();
     if (units.length === 0) {
@@ -659,8 +660,13 @@
         SK.showToast('error', `翻譯失敗:${err.message}`, { stopTimer: true });
       }
     } finally {
-      STATE.translating = false;
-      STATE.abortController = null;
+      // SPA navigation can abort this run and start another while STICKY_SET
+      // is still in flight. Only the run that still owns the controller may
+      // mark the page idle.
+      if (STATE.abortController === abortController) {
+        STATE.translating = false;
+        STATE.abortController = null;
+      }
     }
   };
 
@@ -692,6 +698,7 @@
     if (!pendingRestore) return null;
     return pendingRestore;
   }
+  SK.settlePendingRestore = settlePendingRestore;
 
   async function sendStickyCommand(message) {
     try {
@@ -818,11 +825,23 @@
     STATE.translatedHTML.clear();
     STATE.translated = false;
     STATE.translatedBy = null;  // v1.4.0
-    // Leave the saved sticky slot in place until CLEAR settles. SPA navigation
-    // during this wait still sees it and translates the new route itself.
+    // Leave the saved sticky slot in place until CLEAR settles. A route change
+    // during this wait only suppresses putting this snapshot back. The CLEAR
+    // result is still applied, and the new route waits for it before deciding
+    // whether the saved slot should translate that page.
     // v1.4.11: 清除跨 tab sticky（只影響當前 tab，不影響樹中其他 tab）
     const cleared = await sendStickyCommand({ type: 'STICKY_CLEAR' });
-    if (epoch !== stickyUiEpoch) return { ok: false, stale: true, error: 'superseded' };
+    if (epoch !== stickyUiEpoch) {
+      if (cleared.ok) {
+        stickyServicesWanted = false;
+        stickyClearGeneration += 1;
+        committedSticky = { stickyTranslate: false, stickySlot: null };
+        STATE.stickyTranslate = false;
+        STATE.stickySlot = null;
+        browser.runtime.sendMessage({ type: 'CLEAR_BADGE' }).catch(() => {});
+      }
+      return { ok: false, stale: true, error: cleared.ok ? 'superseded' : cleared.error };
+    }
     if (!cleared.ok) {
       applyStickySurface(snapshot);
       STATE.stickyTranslate = committedSticky.stickyTranslate;
@@ -958,9 +977,10 @@
     try { settings = await browser.storage.sync.get(null); } catch (_) {}
     if (STATE.translating) return;
     STATE.translating = true;
-    STATE.abortController = new AbortController();
+    const abortController = new AbortController();
+    STATE.abortController = abortController;
     const translateStartTime = Date.now();
-    const abortSignal = STATE.abortController.signal;
+    const abortSignal = abortController.signal;
     {
       const skipCheck = settings.skipTraditionalChinesePage === false;
       if (!skipCheck) {
@@ -1070,8 +1090,12 @@
         SK.showToast('error', `翻譯失敗：${err.message}`, { stopTimer: true });
       }
     } finally {
-      STATE.translating = false;
-      STATE.abortController = null;
+      // Same ownership rule as translatePage: a route change during STICKY_SET
+      // may already be translating with its own controller.
+      if (STATE.abortController === abortController) {
+        STATE.translating = false;
+        STATE.abortController = null;
+      }
     }
   };
 
