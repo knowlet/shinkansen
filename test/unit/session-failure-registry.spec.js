@@ -927,3 +927,63 @@ test('a failed leaf span or anchor is sent again after its text changes', async 
     win.close();
   }
 });
+
+test('a failed leaf that becomes a numeric counter does not hold a new paragraph', async () => {
+  const SPAN = 'This leaf span is long enough to translate.';
+  const LATE = 'A paragraph that arrived while the counter kept moving.';
+  const requests = [];
+  const win = loadPage(
+    `<!DOCTYPE html><html lang="en"><body>
+      <span id="leaf">${SPAN}</span>
+      <article id="feed"></article>
+    </body></html>`,
+  );
+  installBrowser(win, async (msg) => {
+    if (msg?.type !== 'TRANSLATE_BATCH_GOOGLE') return { ok: true };
+    const texts = [...(msg.payload?.texts || [])];
+    requests.push(texts);
+    if (texts.some(text => text.includes(SPAN) || /^\d+$/.test(text.trim()))) {
+      return { ok: false, error: 'Google Translate segment count mismatch: expected 1, received 0' };
+    }
+    return {
+      ok: true,
+      result: texts.map(text => `譯:${text}`),
+      usage: { engine: 'google', chars: texts.join('').length, cacheHits: 0 },
+    };
+  });
+
+  let ticker = null;
+  try {
+    prepareDom(win);
+    win.__SK.RESCAN_DELAYS_MS = [60000, 60000];
+    win.__SK.SPA_OBSERVER_DEBOUNCE_MS = 40;
+    await win.__SK.translatePageGoogle();
+    expect(requests.some(texts => texts.some(text => text.includes(SPAN)))).toBe(true);
+    const before = requests.length;
+
+    const feed = win.document.getElementById('feed');
+    const paragraph = win.document.createElement('p');
+    paragraph.id = 'late';
+    paragraph.textContent = LATE;
+    feed.appendChild(paragraph);
+    const leaf = win.document.getElementById('leaf');
+    let n = 0;
+    ticker = win.setInterval(() => {
+      n += 1;
+      leaf.textContent = String(n);
+    }, 10);
+
+    await expect.poll(
+      () => requests.some(texts => texts.some(text => text.includes(LATE))),
+      { timeout: 300 },
+    ).toBe(true);
+    expect(win.document.getElementById('late').textContent).toBe(`譯:${LATE}`);
+    expect(requests.slice(before).some(texts => texts.some(text => /^\d+$/.test(text.trim())))).toBe(false);
+    expect(ticker).not.toBeNull();
+  } finally {
+    if (ticker != null) win.clearInterval(ticker);
+    win.__SK?.cancelRescan?.();
+    win.__SK?.stopSpaObserver?.();
+    win.close();
+  }
+});

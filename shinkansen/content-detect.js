@@ -340,17 +340,39 @@
       seen.add(node);
     }
 
-    // 觀察單一失敗區塊時不跑整頁 selector。那些查詢跟這個區塊無關。
-    // 區塊自己就是一筆失敗（leaf span、獨立連結）時，跟整頁收集一樣把它算進去。
-    // 子層的 fragment 仍由上面的 walker 負責。
-    if (scoped) {
-      if (root && root.nodeType === 1 && !seen.has(root)) {
-        const records = SK.STATE.sessionFailures && SK.STATE.sessionFailures.get(root);
-        if (records && records.has(root)) {
-          results.push({ kind: 'element', el: root });
-          seen.add(root);
-        }
+    // 整頁補抓和失敗區塊共用這一關。失敗紀錄只指出要看哪個節點，不能讓它合格。
+    function blockAncestor(el) {
+      let cur = el.parentElement;
+      while (cur && cur !== document.body) {
+        if (SK.BLOCK_TAGS_SET.has(cur.tagName)) return true;
+        cur = cur.parentElement;
       }
+      return false;
+    }
+
+    function supplementaryLeaf(el) {
+      if (!el || el.nodeType !== 1 || seen.has(el)) return false;
+      if (el.hasAttribute('data-shinkansen-translated')) return false;
+      if (blockAncestor(el) || SK.containsBlockDescendant(el)) return false;
+      if (isInsideExcludedContainer(el) || isInteractiveWidgetContainer(el)) return false;
+      if (!SK.isVisible(el) || !isCandidateText(el)) return false;
+      if ((el.innerText || '').trim().length < 20) return false;
+      if (el.tagName === 'A') return true;
+      return (el.tagName === 'DIV' || el.tagName === 'SPAN') && el.children.length === 0;
+    }
+
+    function takeLeaf(el, stat) {
+      if (!supplementaryLeaf(el)) return;
+      if (stats) stats[stat] = (stats[stat] || 0) + 1;
+      results.push({ kind: 'element', el });
+      seen.add(el);
+    }
+
+    // 觀察單一失敗區塊時不跑整頁 selector。子層的 fragment 仍由上面的 walker 負責。
+    if (scoped) {
+      const records = root && root.nodeType === 1
+        && SK.STATE.sessionFailures && SK.STATE.sessionFailures.get(root);
+      if (records && records.has(root)) takeLeaf(root, 'scopedLeaf');
       return results;
     }
 
@@ -366,51 +388,8 @@
       results.push({ kind: 'element', el });
     });
 
-    // v0.42: leaf content anchor 補抓
-    document.querySelectorAll('a').forEach(a => {
-      if (seen.has(a)) return;
-      if (a.hasAttribute('data-shinkansen-translated')) return;
-      let cur = a.parentElement;
-      let hasBlockAncestor = false;
-      while (cur && cur !== document.body) {
-        if (SK.BLOCK_TAGS_SET.has(cur.tagName)) { hasBlockAncestor = true; break; }
-        cur = cur.parentElement;
-      }
-      if (hasBlockAncestor) return;
-      if (SK.containsBlockDescendant(a)) return;
-      if (isInsideExcludedContainer(a)) return;
-      if (isInteractiveWidgetContainer(a)) return;
-      if (!SK.isVisible(a)) return;
-      if (!isCandidateText(a)) return;
-      const txt = (a.innerText || '').trim();
-      if (txt.length < 20) return;
-      if (stats) stats.leafContentAnchor = (stats.leafContentAnchor || 0) + 1;
-      results.push({ kind: 'element', el: a });
-      seen.add(a);
-    });
-
-    // v1.0.8: leaf content element 補抓（CSS-in-JS 框架）
-    document.querySelectorAll('div, span').forEach(d => {
-      if (seen.has(d)) return;
-      if (d.hasAttribute('data-shinkansen-translated')) return;
-      if (d.children.length > 0) return;
-      let cur = d.parentElement;
-      let hasBlockAncestor = false;
-      while (cur && cur !== document.body) {
-        if (SK.BLOCK_TAGS_SET.has(cur.tagName)) { hasBlockAncestor = true; break; }
-        cur = cur.parentElement;
-      }
-      if (hasBlockAncestor) return;
-      if (isInsideExcludedContainer(d)) return;
-      if (isInteractiveWidgetContainer(d)) return;
-      if (!SK.isVisible(d)) return;
-      if (!isCandidateText(d)) return;
-      const txt = (d.innerText || '').trim();
-      if (txt.length < 20) return;
-      if (stats) stats.leafContentDiv = (stats.leafContentDiv || 0) + 1;
-      results.push({ kind: 'element', el: d });
-      seen.add(d);
-    });
+    document.querySelectorAll('a').forEach(a => takeLeaf(a, 'leafContentAnchor'));
+    document.querySelectorAll('div, span').forEach(d => takeLeaf(d, 'leafContentDiv'));
 
     // v1.0.22: grid cell leaf text 補抓
     document.querySelectorAll('table[role="grid"] td').forEach(td => {
