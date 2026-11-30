@@ -281,11 +281,55 @@
     return new URL(location.href).searchParams.get('v') || null;
   }
 
+  let liveSubtitleOverride = null;
+
   async function getYtConfig() {
     if (SK.YT.config) return SK.YT.config;
     const saved = await browser.storage.sync.get('ytSubtitle');
-    SK.YT.config = { ...DEFAULT_YT_CONFIG, ...(saved.ytSubtitle || {}) };
+    if (SK.YT.config) return SK.YT.config;
+    SK.YT.config = {
+      ...DEFAULT_YT_CONFIG,
+      ...(saved.ytSubtitle || {}),
+      ...(liveSubtitleOverride || {}),
+    };
+    liveSubtitleOverride = null;
     return SK.YT.config;
+  }
+
+  function subtitleEngineOrModelChanged(prev, next) {
+    return engineOf(prev) !== engineOf(next)
+      || (prev?.model || '') !== (next?.model || '');
+  }
+
+  // 引擎和模型以 storage 的最新值為準。換了就關掉這一輪的完成狀態，
+  // 進行中的結果不能寫進新的一輪，後面的視窗用新的引擎送。
+  function applyLiveSubtitleSettings(nextValue) {
+    const YT = SK.YT;
+    if (!YT.config) {
+      liveSubtitleOverride = nextValue || {};
+      return;
+    }
+    const next = { ...YT.config, ...(nextValue || {}) };
+    const retire = YT.active && subtitleEngineOrModelChanged(YT.config, next);
+    YT.config = next;
+    if (!retire) return;
+    installTranslationSession();
+    YT.translatedWindows = new Set();
+    YT.captionMap = new Map();
+    YT.translatedUpToMs = 0;
+    const video = YT.videoEl || document.querySelector('video');
+    const currentMs = video ? Math.floor(video.currentTime * 1000) : 0;
+    const windowSizeMs = (next.windowSizeS || 30) * 1000;
+    const windowStartMs = Math.floor(currentMs / windowSizeMs) * windowSizeMs;
+    showCaptionStatus('翻譯中…');
+    translateWindowFrom(windowStartMs);
+  }
+
+  if (browser.storage?.onChanged?.addListener) {
+    browser.storage.onChanged.addListener((changes, area) => {
+      if (area !== 'sync' || !changes.ytSubtitle) return;
+      applyLiveSubtitleSettings(changes.ytSubtitle.newValue);
+    });
   }
 
   // ─── 時間字串轉 ms（TTML 格式 "HH:MM:SS.mmm"） ────────────
@@ -693,8 +737,11 @@
       const still = [];
       for (const unit of batchUnits) {
         if (unitComplete(session, unit)) continue;
-        if (pendingAttempt(session, unit) || overlapsDistinctPending(session, unit)) {
-          skipped.push(unit);
+        const pending = pendingAttempt(session, unit);
+        if (pending || overlapsDistinctPending(session, unit)) {
+          // 別的視窗已經送出的那筆要連 attempt 一起留下。只留 unit 的話，
+          // 這批自己的請求結束後，那個失敗會看起來像還沒送過。
+          skipped.push({ unit, attempt: pending || null });
           continue;
         }
         still.push(unit);
@@ -739,11 +786,14 @@
         const held = waiting.map(item => item.attempt);
         const wave = await dispatchWave(session, ready, windowStartMs, config);
         if (wave.aborted || !sessionIsCurrent(session) || !SK.YT.active) return;
-        const failure = attemptFailure(held);
+        const skippedAttempts = wave.skipped.map(item => item.attempt).filter(Boolean);
+        await Promise.all(skippedAttempts.filter(attempt => !attempt.outcome).map(attempt => attempt.promise));
+        if (!sessionIsCurrent(session) || !SK.YT.active) return;
+        const failure = attemptFailure(held.concat(skippedAttempts));
         if (failure) throw new Error(failure);
         pending = deferred.concat(
           waiting.map(item => item.unit).filter(unit => !unitComplete(session, unit)),
-          wave.skipped,
+          wave.skipped.map(item => item.unit).filter(unit => !unitComplete(session, unit)),
         );
         continue;
       }
@@ -1015,6 +1065,9 @@
   function rememberSource(el) {
     const live = el.textContent.trim();
     if (!live || live === el.dataset.skShown) return;
+    // 畫面上的字已經不是上次畫上去的那句。先清掉舊 key，再決定要不要記新的。
+    // 中文過濾若留著舊 key，節點被改成「日本語」時會被蓋回上一句的譯文。
+    delete el.dataset.skOrig;
     if (RE_CJK.test(live)) return;
     el.dataset.skOrig = normText(live);
   }
