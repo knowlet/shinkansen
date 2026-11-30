@@ -987,3 +987,50 @@ test('a failed leaf that becomes a numeric counter does not hold a new paragraph
     win.close();
   }
 });
+
+test('a failed short note is sent again after its text changes', async () => {
+  const NOTE = 'New note.';
+  const EDITED = 'Newer note.';
+  const requests = [];
+  const win = loadPage(
+    `<!DOCTYPE html><html lang="en"><body>
+      <span id="note" role="note">${NOTE}</span>
+    </body></html>`,
+  );
+  installBrowser(win, async (msg) => {
+    if (msg?.type !== 'TRANSLATE_BATCH_GOOGLE') return { ok: true };
+    const texts = [...(msg.payload?.texts || [])];
+    requests.push(texts);
+    if (texts.some(text => text.includes(NOTE) && !text.includes(EDITED))) {
+      return { ok: false, error: 'Google Translate segment count mismatch: expected 1, received 0' };
+    }
+    return {
+      ok: true,
+      result: texts.map(text => `譯:${text}`),
+      usage: { engine: 'google', chars: texts.join('').length, cacheHits: 0 },
+    };
+  });
+
+  try {
+    prepareDom(win);
+    win.__SK.RESCAN_DELAYS_MS = [0, 0];
+    win.__SK.SPA_OBSERVER_DEBOUNCE_MS = 0;
+    const before = win.__SK.collectParagraphs().map(unit => unit.el?.id);
+    expect(before).toEqual(['note']);
+
+    await win.__SK.translatePageGoogle();
+    expect(requests.some(texts => texts.some(text => text.includes(NOTE)))).toBe(true);
+    const beforeEdit = requests.length;
+    await flushMacrotask();
+    await flushMacrotask();
+    expect(requests).toHaveLength(beforeEdit);
+
+    win.document.getElementById('note').textContent = EDITED;
+    await expect.poll(() => requests.some(texts => texts.some(text => text.includes(EDITED)))).toBe(true);
+    expect(requests.filter(texts => texts.some(text => text.includes(NOTE) && !text.includes(EDITED)))).toHaveLength(1);
+  } finally {
+    win.__SK?.cancelRescan?.();
+    win.__SK?.stopSpaObserver?.();
+    win.close();
+  }
+});
