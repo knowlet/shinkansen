@@ -2,7 +2,7 @@
 // stay out of translatedWindows so that raising the cap and seeking back
 // requests and translates the captions. Coverage from a later window must not
 // make that seek skip the failed one. A failed displayed window must also
-// clear the "翻譯中…" indicator instead of leaving its timer running.
+// replace a visible "翻譯中…" indicator and stop its 250ms timer.
 import { test, expect } from '@playwright/test';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -202,8 +202,11 @@ test('the displayed window clears the translating indicator when its caption exc
     return origClear(id);
   };
 
+  let releaseResponse;
+  const responseGate = new Promise(resolve => { releaseResponse = resolve; });
   const pageBrowser = browserMock(async (msg) => {
     if (msg?.type !== 'TRANSLATE_SUBTITLE_BATCH') return { ok: true };
+    await responseGate;
     try {
       await limiter.acquire(estimateInputTokens(msg.payload?.texts || []));
     } catch (err) {
@@ -232,7 +235,15 @@ test('the displayed window clears the translating indicator when its caption exc
       groupId: null,
     }];
 
-    await win.__SK.translateYouTubeSubtitles();
+    const pending = win.__SK.translateYouTubeSubtitles();
+    await expect.poll(() => {
+      const status = win.document.getElementById('__sk-yt-caption-status');
+      return status?.isConnected === true
+        && status.textContent === '翻譯中…'
+        && watched.size > 0;
+    }).toBe(true);
+    releaseResponse();
+    await pending;
 
     const status = win.document.getElementById('__sk-yt-caption-status');
     expect(status).toBeTruthy();
@@ -244,6 +255,7 @@ test('the displayed window clears the translating indicator when its caption exc
     expect(watched.size).toBe(0);
     expect(win.__SK.YT.translatedWindows.has(0)).toBe(false);
   } finally {
+    releaseResponse();
     win.__SK?.stopYouTubeTranslation?.();
     win.close();
   }
