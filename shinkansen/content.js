@@ -111,10 +111,10 @@
   async function rescanTick() {
     rescanTimer = null;
     if (!STATE.translated) return;
-    const newUnits = SK.collectParagraphs();
+    const newUnits = SK.excludeSessionFailures(SK.collectParagraphs());
     if (newUnits.length > 0) {
       try {
-        const { done, failures } = await SK.translateUnits(newUnits);
+        const { done, failures } = await SK.translateSessionUnits(newUnits);
         if (!STATE.translated) return;
         if (done > 0) {
           SK.sendLog('info', 'translate', 'rescan caught new units', { done, failures: failures.length, attempt: rescanAttempts + 1 });
@@ -281,6 +281,7 @@
         const elapsed = Date.now() - t0;
         SK.sendLog('error', 'translate', `batch ${batchIdx + 1}/${jobs.length} FAILED`, { elapsed, start: job.start, error: err.message });
         failures.push({ start: job.start, count: job.texts.length, error: err.message });
+        SK.recordSessionFailures(job.units);
       }
     });
 
@@ -370,6 +371,7 @@
       }
     }
 
+    SK.clearSessionFailures();
     STATE.translating = true;
     STATE.abortController = new AbortController();
     const translateStartTime = Date.now();
@@ -527,6 +529,7 @@
           STATE.originalHTML.clear();
         }
         STATE.translated = false;
+        SK.clearSessionFailures();
         SK.showToast('success', '已取消翻譯', { progress: 1, stopTimer: true, autoHideMs: 2000 });
         return;
       }
@@ -649,6 +652,7 @@
     STATE.translatedHTML.clear();
     STATE.translated = false;
     STATE.translatedBy = null;  // v1.4.0
+    SK.clearSessionFailures();
     STATE.stickyTranslate = false;
     STATE.stickySlot = null;    // v1.4.12
     browser.runtime.sendMessage({ type: 'CLEAR_BADGE' }).catch(() => {});
@@ -720,6 +724,7 @@
       } catch (err) {
         SK.sendLog('error', 'translate', `google batch ${batchIdx + 1} FAILED`, { error: err.message });
         failures.push({ start: job.start, count: job.texts.length, error: err.message });
+        SK.recordSessionFailures(job.units);
       }
     });
 
@@ -728,6 +733,14 @@
     });
 
     return { done, total, failures, chars: totalChars };
+  };
+
+  // 自動 rescan 只走使用者這次選的引擎。translatedBy 還沒定時不送 Gemini。
+  SK.translateSessionUnits = async function translateSessionUnits(units, options) {
+    if (STATE.translatedBy === 'google') return SK.translateUnitsGoogle(units, options);
+    if (STATE.translatedBy === 'gemini') return SK.translateUnits(units, options);
+    SK.sendLog('warn', 'translate', 'rescan has no session engine; skipping', { units: units.length });
+    return { done: 0, total: units.length, failures: [] };
   };
 
   // ─── v1.4.0: Google Translate 翻譯整頁 ──────────────────────
@@ -777,6 +790,7 @@
       }
     }
 
+    SK.clearSessionFailures();
     STATE.translating = true;
     STATE.abortController = new AbortController();
     const translateStartTime = Date.now();
@@ -820,6 +834,7 @@
           STATE.originalHTML.clear();
         }
         STATE.translated = false;
+        SK.clearSessionFailures();
         SK.showToast('success', '已取消翻譯', { progress: 1, stopTimer: true, autoHideMs: 2000 });
         return;
       }

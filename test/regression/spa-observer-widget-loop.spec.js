@@ -67,6 +67,7 @@ test('spa-observer-widget-loop: widget 週期性重設 DOM 不應讓 translateUn
   await evaluate(`
     (() => {
       window.__SK.STATE.translated = true;
+      window.__SK.STATE.translatedBy = 'gemini';
       window.__SK.startSpaObserver();
     })()
   `);

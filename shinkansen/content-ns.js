@@ -35,6 +35,32 @@ if (window.__shinkansen_loaded) {
     // v1.4.12: 記錄本次翻譯使用的 preset slot（1/2/3），供 SPA 導航續翻 + 跨 tab sticky 用。
     // null = 非 preset 觸發（例如 autoTranslate 白名單、popup 按鈕舊路徑）。
     stickySlot: null,
+    // 這次翻譯裡失敗的段落節點。自動 rescan 跳過它們，避免同一段再送去別的引擎。
+    sessionFailedNodes: new Set(),
+  };
+
+  SK.failedUnitNode = function failedUnitNode(unit) {
+    if (!unit) return null;
+    return unit.kind === 'fragment' ? (unit.startNode || null) : (unit.el || null);
+  };
+
+  SK.recordSessionFailures = function recordSessionFailures(units) {
+    const failed = SK.STATE.sessionFailedNodes;
+    if (!failed) return;
+    for (const unit of units || []) {
+      const node = SK.failedUnitNode(unit);
+      if (node) failed.add(node);
+    }
+  };
+
+  SK.clearSessionFailures = function clearSessionFailures() {
+    SK.STATE.sessionFailedNodes?.clear();
+  };
+
+  SK.excludeSessionFailures = function excludeSessionFailures(units) {
+    const failed = SK.STATE.sessionFailedNodes;
+    if (!failed || failed.size === 0) return units;
+    return units.filter(unit => !failed.has(SK.failedUnitNode(unit)));
   };
 
   // v1.4.12: content script 在 storage.sync.translatePresets 尚未寫入時的 fallback

@@ -27,6 +27,7 @@
     STATE.translatedHTML.clear();
     STATE.cache.clear();
     STATE.translated = false;
+    SK.clearSessionFailures();
     STATE._glossaryPromise = null;
     browser.runtime.sendMessage({ type: 'CLEAR_BADGE' }).catch(() => {});
     SK.hideToast();
@@ -240,7 +241,7 @@
     }
     spaObserverRescanCount++;
 
-    let newUnits = SK.collectParagraphs();
+    let newUnits = SK.excludeSessionFailures(SK.collectParagraphs());
     if (newUnits.length === 0) return;
 
     // v1.2.1: 過濾掉此 SPA session 內已翻譯過的文字，防止頁面 widget 週期性重設 DOM 造成無限迴圈
@@ -260,7 +261,7 @@
     SK.sendLog('info', 'spa', `SPA observer rescan #${spaObserverRescanCount}`, { newUnits: newUnits.length });
     SK.showToast('loading', `翻譯新內容… 0 / ${newUnits.length}`, { progress: 0, startTimer: true });
     try {
-      const { done, failures } = await SK.translateUnits(newUnits, {
+      const { done, failures } = await SK.translateSessionUnits(newUnits, {
         onProgress: (d, t) => SK.showToast('loading', `翻譯新內容… ${d} / ${t}`, {
           progress: d / t,
         }),
