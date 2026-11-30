@@ -670,6 +670,19 @@
     return changed;
   }
 
+  // 一批落地、或視窗結束時，沒完成的單位改成失敗。done 不會被蓋掉。
+  // 相同單位還有別的請求在飛就先留著，那次請求會自己結算。
+  function failUnfinishedUnits(session, units) {
+    if (!units || !sessionIsCurrent(session) || !SK.YT.active) return;
+    let changed = false;
+    for (const unit of units) {
+      if (unitComplete(session, unit)) continue;
+      if (identicalInFlight(session, unit)) continue;
+      if (setCueStates(unit.keys, 'failed')) changed = true;
+    }
+    if (changed) refreshVisibleCaptions();
+  }
+
   function rememberCue(startMs, keys, lines) {
     const YT = SK.YT;
     if (!YT.cues) YT.cues = [];
@@ -724,7 +737,7 @@
     });
   }
 
-  async function dispatchWave(session, units, windowStartMs) {
+  async function dispatchWave(session, units, windowStartMs, sentIds) {
     const YT = SK.YT;
     const skipped = [];
     const videoNowMs = YT.videoEl ? YT.videoEl.currentTime * 1000 : 0;
@@ -767,6 +780,7 @@
       }
       if (!still.length) return Promise.resolve();
       retainUnits(session, still);
+      for (const unit of still) sentIds.add(unitId(unit));
       return Promise.resolve()
         .then(() => sendSubtitleBatch(still.map(u => u.text)))
         .then(res => {
@@ -792,7 +806,11 @@
             captionMapSize: YT.captionMap.size,
           });
         })
-        .finally(() => releaseUnits(session, still));
+        .finally(() => {
+          releaseUnits(session, still);
+          // 這一批沒翻成的，在這一批落地時就失敗。後面的批還在飛，視窗鎖先留著。
+          failUnfinishedUnits(session, still);
+        });
     };
 
     // batch 0 先送（暖熱 cache），再並行送 batch 1+。
@@ -812,12 +830,12 @@
     return { skipped, aborted: false };
   }
 
-  async function dispatchUnits(session, units, windowStartMs) {
+  async function dispatchUnits(session, units, windowStartMs, sentIds) {
     let pending = units.slice();
     while (pending.length && sessionIsCurrent(session) && SK.YT.active) {
       const { ready, deferred } = partitionWave(session, pending);
       if (ready.length) {
-        const wave = await dispatchWave(session, ready, windowStartMs);
+        const wave = await dispatchWave(session, ready, windowStartMs, sentIds);
         if (wave.aborted || !sessionIsCurrent(session) || !SK.YT.active) return;
         pending = deferred.concat(wave.skipped);
         continue;
@@ -840,6 +858,7 @@
 
     let windowEndMs = windowStartMs + DEFAULT_YT_CONFIG.windowSizeS * 1000;
     let windowUnits = null;
+    const sentIds = new Set();
     try {
       const config = await getYtConfig();
       if (!sessionIsCurrent(session) || !YT.active) return;
@@ -877,7 +896,7 @@
       const allUnits = windowSegs.length > 0 ? buildTranslationUnits(windowSegs, preserve) : [];
       windowUnits = allUnits;
       if (allUnits.length > 0) {
-        await dispatchUnits(session, allUnits, windowStartMs);
+        await dispatchUnits(session, allUnits, windowStartMs, sentIds);
       }
       if (!sessionIsCurrent(session) || !YT.active) return;
       // 還有單位沒完成（這次失敗、仍在別的請求裡，或重疊群組還沒輪到）就不記這個視窗。
@@ -927,15 +946,13 @@
         showCaptionFailure(message, windowStartMs, windowEndMs);
       }
     } finally {
-      // 這次沒送完、也沒有別的請求在飛的單位改成失敗，畫面上才不會一直停在 pending。
+      // 送過的單位已經在各自的批次落地時結算。這裡只處理這次沒送出的。
       if (windowUnits && sessionIsCurrent(session) && YT.active) {
-        let changed = false;
+        const neverSent = [];
         for (const unit of windowUnits) {
-          if (unitComplete(session, unit)) continue;
-          if (identicalInFlight(session, unit) || overlapsDistinctInFlight(session, unit)) continue;
-          if (setCueStates(unit.keys, 'failed')) changed = true;
+          if (!sentIds.has(unitId(unit))) neverSent.push(unit);
         }
-        if (changed) refreshVisibleCaptions();
+        failUnfinishedUnits(session, neverSent);
       }
       // 只放掉這次 session 的鎖。換片後舊的 finally 不能清掉新影片的同一個視窗。
       session.translatingWindows.delete(windowStartMs);

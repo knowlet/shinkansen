@@ -384,7 +384,8 @@
     }
 
     function isGridLeafOf(el, td) {
-      if (!el || el === td || seen.has(el)) return false;
+      // 格子本身不是葉。外層 cell 掃到內層 td 時，翻那個 td 會把裡面的按鈕清掉。
+      if (!el || el === td || el.tagName === 'TD' || seen.has(el)) return false;
       if (el.hasAttribute('data-shinkansen-translated')) return false;
       for (const child of el.children) {
         if ((child.innerText || '').trim().length >= 15) return false;

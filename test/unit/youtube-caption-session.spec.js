@@ -1888,3 +1888,85 @@ test('a seek-back retry holds the cue while that request is in flight', async ()
     win.close();
   }
 });
+
+test('a rejected middle batch fails its cues while a later batch is open', async () => {
+  const calls = [];
+  let holdLast = null;
+  const dom = domWith(
+    `<div class="ytp-caption-window-container">
+       <div class="caption-window" id="cap"></div>
+     </div>
+     <video></video>`,
+    'middle-batch',
+  );
+  const win = dom.window;
+  const pageBrowser = browserMock(async (msg) => {
+    if (msg?.type !== 'TRANSLATE_SUBTITLE_BATCH') return { ok: true };
+    const texts = [...(msg.payload?.texts || [])];
+    calls.push(texts);
+    if (texts.length === 8) return { ok: false, error: 'middle failed' };
+    if (texts.length === 1 && texts[0] === 'Line 9') {
+      holdLast = deferred();
+      const outcome = await holdLast.promise;
+      return { ok: true, result: outcome.result, usage: usage() };
+    }
+    return { ok: true, result: texts.map(() => '甲'), usage: usage() };
+  }, async () => ({ ytSubtitle: { onTheFly: true, autoTranslate: false } }));
+  win.chrome = pageBrowser;
+  win.browser = pageBrowser;
+
+  try {
+    loadYouTube(win);
+    const segs = [];
+    for (let i = 0; i < 10; i += 1) {
+      segs.push({
+        startMs: i * 1000,
+        endMs: i * 1000 + 800,
+        text: `Line ${i}`,
+        normText: `line ${i}`,
+        groupId: null,
+      });
+    }
+    win.__SK.YT.rawSegments = segs;
+    const video = win.document.querySelector('video');
+    video.currentTime = 0;
+    const running = win.__SK.translateYouTubeSubtitles();
+
+    await expect.poll(() => calls.length).toBe(3);
+    await expect.poll(() => {
+      const cues = win.__SK.YT.cues || [];
+      return cues.length === 10
+        && cues[0].state === 'done'
+        && cues.slice(1, 9).every(cue => cue.state === 'failed')
+        && cues[9].state === 'pending';
+    }).toBe(true);
+    expect(win.__SK.YT.translatingWindows.size).toBe(1);
+    expect(calls[0]).toEqual(['Line 0']);
+    expect(calls[1]).toHaveLength(8);
+    expect(calls[2]).toEqual(['Line 9']);
+
+    win.__SK.YT.captionMap.set('line 1', '壹');
+    video.currentTime = 1;
+    const cap = win.document.getElementById('cap');
+    const line = win.document.createElement('span');
+    line.className = 'ytp-caption-segment';
+    line.textContent = 'Line 1';
+    cap.appendChild(line);
+    await expect.poll(() => line.textContent).toBe('壹');
+    expect(calls.some(texts => texts.includes('line 1'))).toBe(false);
+
+    video.currentTime = 2;
+    line.textContent = 'Line 2';
+    await expect.poll(() => calls.some(texts => texts.includes('line 2'))).toBe(true);
+    await expect.poll(() => line.textContent).toBe('甲');
+    expect(win.__SK.YT.translatingWindows.size).toBe(1);
+    expect(win.__SK.YT.cues[9].state).toBe('pending');
+    holdLast.resolve({ result: ['終'] });
+    await running;
+    expect(win.__SK.YT.translatingWindows.size).toBe(0);
+  } finally {
+    if (holdLast) holdLast.resolve({ result: ['終'] });
+    win.__SK?.stopYouTubeTranslation?.();
+    win.close();
+  }
+});

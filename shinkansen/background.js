@@ -698,22 +698,29 @@ async function handleTranslateGoogle(payload, sender, cacheSuffix) {
   }
 
   // 整批都在快取裡時 chars 是 0，仍記 cacheHits。內容腳本不再寫第二筆。
-  await usageDB.logTranslation({
-    url: sender?.tab?.url || '',
-    title: '',
-    engine: 'google',
-    model: 'google-translate',
-    inputTokens: 0,
-    outputTokens: 0,
-    cachedTokens: 0,
-    billedInputTokens: 0,
-    billedCostUSD: 0,
-    chars: totalChars,
-    segments: missingTexts.length,
-    cacheHits,
-    durationMs: 0,
-    timestamp: Date.now(),
-  });
+  // 用量寫不進去不能把已經到手的譯文變成錯誤。
+  try {
+    await usageDB.logTranslation({
+      url: sender?.tab?.url || '',
+      title: '',
+      engine: 'google',
+      model: 'google-translate',
+      inputTokens: 0,
+      outputTokens: 0,
+      cachedTokens: 0,
+      billedInputTokens: 0,
+      billedCostUSD: 0,
+      chars: totalChars,
+      segments: missingTexts.length,
+      cacheHits,
+      durationMs: 0,
+      timestamp: Date.now(),
+    });
+  } catch (err) {
+    debugLog('warn', 'usage', 'google usage log failed', {
+      error: err?.message || String(err),
+    });
+  }
 
   // 4. 合併結果
   const result = cached.slice();
