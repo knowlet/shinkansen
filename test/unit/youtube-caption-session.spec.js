@@ -16,8 +16,8 @@
 // engine. A caption window is repainted from the ordered source keys whenever
 // its lines change. A batch that skips a unit keeps that unit's attempt,
 // including one that already failed during the same pass. A reused node
-// drops its old source key before the CJK check. A new window size drops
-// the old window completion and requests the current range again.
+// drops its old source key before the CJK check. A window size that is
+// not a positive finite number uses the 30 second default.
 import { test, expect } from '@playwright/test';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -1169,60 +1169,44 @@ test('a later batch adopts an attempt that failed before the first batch finishe
   }
 });
 
-test('a larger window size does not reuse the previous window completion', async () => {
-  const calls = [];
-  let onChanged = () => {};
-  const dom = domWith(
-    `<div class="ytp-caption-window-container"></div><video></video>`,
-    'window-size',
-  );
-  const win = dom.window;
-  const pageBrowser = browserMock(async (msg) => {
-    if (msg?.type !== 'TRANSLATE_SUBTITLE_BATCH') return { ok: true };
-    const texts = [...(msg.payload?.texts || [])];
-    const gate = deferred();
-    calls.push({ texts, gate });
-    const outcome = await gate.promise;
-    return { ok: true, result: outcome.result, usage: usage() };
-  });
-  pageBrowser.storage.onChanged = {
-    addListener(fn) { onChanged = fn; },
-  };
-  win.chrome = pageBrowser;
-  win.browser = pageBrowser;
+test('a non-positive window size uses the 30 second default', async () => {
+  const cases = [
+    { windowSizeS: -10, expected: 30, calls: [['Hello']] },
+    { windowSizeS: Infinity, expected: 30, calls: [['Hello']] },
+    { windowSizeS: 45, expected: 45, calls: [['Hello'], ['Later']] },
+  ];
+  for (const item of cases) {
+    const calls = [];
+    const dom = domWith(
+      `<div class="ytp-caption-window-container"></div><video></video>`,
+      'window-size',
+    );
+    const win = dom.window;
+    const pageBrowser = browserMock(async (msg) => {
+      if (msg?.type !== 'TRANSLATE_SUBTITLE_BATCH_GOOGLE') return { ok: true };
+      calls.push([...(msg.payload?.texts || [])]);
+      return { ok: true, result: msg.payload.texts.map(text => `譯${text}`), usage: usage() };
+    }, async () => ({ ytSubtitle: { windowSizeS: item.windowSizeS, engine: 'google' } }));
+    win.chrome = pageBrowser;
+    win.browser = pageBrowser;
 
-  try {
-    loadYouTube(win);
-    win.__SK.YT.rawSegments = [
-      { startMs: 1000, endMs: 2000, text: 'Hello', normText: 'hello', groupId: null },
-      { startMs: 40000, endMs: 41000, text: 'Later', normText: 'later', groupId: null },
-    ];
-    const video = win.document.querySelector('video');
-    video.currentTime = 0;
-    win.__SK.translateYouTubeSubtitles();
-    await expect.poll(() => calls.map(call => call.texts)).toEqual([['Hello']]);
-    calls[0].gate.resolve({ result: ['你好'] });
-    await expect.poll(() => win.__SK.YT.translatedWindows.has(0)).toBe(true);
-    expect(win.__SK.YT.translatedUpToMs).toBe(30000);
-
-    onChanged({ ytSubtitle: { newValue: { windowSizeS: 60, engine: 'google' } } }, 'sync');
-    expect(win.__SK.YT.config.windowSizeS).toBe(60);
-    expect(win.__SK.YT.config.engine).toBeUndefined();
-    expect(win.__SK.YT.translatedWindows.has(0)).toBe(false);
-
-    video.currentTime = 40;
-    video.dispatchEvent(new win.Event('seeked'));
-    await expect.poll(() => calls.map(call => call.texts)).toEqual([['Hello'], ['Later']]);
-    expect(win.__SK.YT.translatedWindows.has(0)).toBe(false);
-    calls[1].gate.resolve({ result: ['之後'] });
-    await expect.poll(() => win.__SK.YT.captionMap.get('later')).toBe('之後');
-    expect(win.__SK.YT.translatedWindows.has(0)).toBe(true);
-    expect(win.__SK.YT.translatedUpToMs).toBe(60000);
-    expect(calls.map(call => call.texts)).toEqual([['Hello'], ['Later']]);
-  } finally {
-    for (const call of calls) call.gate.resolve({ result: call.texts });
-    win.__SK?.stopYouTubeTranslation?.();
-    win.close();
+    try {
+      loadYouTube(win);
+      win.__SK.YT.rawSegments = [
+        { startMs: 1000, endMs: 2000, text: 'Hello', normText: 'hello', groupId: null },
+        { startMs: 40000, endMs: 41000, text: 'Later', normText: 'later', groupId: null },
+      ];
+      win.document.querySelector('video').currentTime = 0;
+      await win.__SK.translateYouTubeSubtitles();
+      expect(win.__SK.YT.config.windowSizeS).toBe(item.expected);
+      expect(win.__SK.YT.config.engine).toBe('google');
+      expect(calls).toEqual(item.calls);
+      expect(win.__SK.YT.translatedUpToMs).toBe(item.expected * 1000);
+      expect(win.__SK.YT.translatedWindows.has(0)).toBe(true);
+    } finally {
+      win.__SK?.stopYouTubeTranslation?.();
+      win.close();
+    }
   }
 });
 

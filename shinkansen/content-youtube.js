@@ -281,40 +281,22 @@
     return new URL(location.href).searchParams.get('v') || null;
   }
 
+  function finiteWindowSizeS(value) {
+    const size = Number(value);
+    return Number.isFinite(size) && size > 0 ? size : DEFAULT_YT_CONFIG.windowSizeS;
+  }
+
   async function getYtConfig() {
     if (SK.YT.config) return SK.YT.config;
     const saved = await browser.storage.sync.get('ytSubtitle');
     if (SK.YT.config) return SK.YT.config;
-    SK.YT.config = { ...DEFAULT_YT_CONFIG, ...(saved.ytSubtitle || {}) };
+    const stored = saved.ytSubtitle || {};
+    SK.YT.config = {
+      ...DEFAULT_YT_CONFIG,
+      ...stored,
+      windowSizeS: finiteWindowSizeS(stored.windowSizeS),
+    };
     return SK.YT.config;
-  }
-
-  // 視窗寬度是這條 oversized-window 路徑的邊界。改了之後，舊的起點不能
-  // 再代表新的範圍，進行中的鎖也要放掉，然後用新的邊界排當前視窗。
-  // 引擎和模型仍只在啟動時讀取。
-  function applyWindowSizeChange(nextValue) {
-    const YT = SK.YT;
-    if (!YT.active || !YT.config || !nextValue || nextValue.windowSizeS == null) return;
-    const nextSize = Number(nextValue.windowSizeS);
-    const prevSize = Number(YT.config.windowSizeS || DEFAULT_YT_CONFIG.windowSizeS);
-    if (!nextSize || nextSize === prevSize) return;
-    YT.config = { ...YT.config, windowSizeS: nextSize };
-    YT.translatedWindows = new Set();
-    YT.translatingWindows?.clear();
-    const video = YT.videoEl || document.querySelector('video');
-    const currentMs = video ? Math.floor(video.currentTime * 1000) : 0;
-    const windowSizeMs = nextSize * 1000;
-    const windowStartMs = Math.floor(currentMs / windowSizeMs) * windowSizeMs;
-    YT.translatedUpToMs = windowStartMs;
-    if (!YT.rawSegments.length) return;
-    translateWindowFrom(windowStartMs);
-  }
-
-  if (browser.storage?.onChanged?.addListener) {
-    browser.storage.onChanged.addListener((changes, area) => {
-      if (area !== 'sync' || !changes.ytSubtitle) return;
-      applyWindowSizeChange(changes.ytSubtitle.newValue);
-    });
   }
 
   // ─── 時間字串轉 ms（TTML 格式 "HH:MM:SS.mmm"） ────────────
@@ -826,10 +808,8 @@
     session.translatingWindows.add(windowStartMs);
 
     let windowEndMs = windowStartMs + DEFAULT_YT_CONFIG.windowSizeS * 1000;
-    let scheduledSize = null;
     try {
       const config = await getYtConfig();
-      scheduledSize = config.windowSizeS || 30;
       if (!sessionIsCurrent(session) || !YT.active) return;
 
       const windowSizeMs = (config.windowSizeS || 30) * 1000;
@@ -862,8 +842,6 @@
         await dispatchUnits(session, allUnits, windowStartMs, config);
       }
       if (!sessionIsCurrent(session) || !YT.active) return;
-      // 視窗寬度在這次請求期間變了。舊的終點不能記成新範圍已經翻完。
-      if ((YT.config?.windowSizeS || 30) !== (config.windowSizeS || 30)) return;
       // 還有單位沒完成（這次失敗、仍在別的請求裡，或重疊群組還沒輪到）就不記這個視窗。
       if (allUnits.some(unit => !unitComplete(session, unit))) return;
 
@@ -912,11 +890,7 @@
       }
     } finally {
       // 只放掉這次 session 的鎖。換片後舊的 finally 不能清掉新影片的同一個視窗。
-      // 視窗寬度變了之後，新的那次已經拿著同一個起點，舊的 finally 不能把它放掉。
-      const currentSize = SK.YT.config?.windowSizeS || 30;
-      if (scheduledSize == null || scheduledSize === currentSize) {
-        session.translatingWindows.delete(windowStartMs);
-      }
+      session.translatingWindows.delete(windowStartMs);
     }
   }
 
