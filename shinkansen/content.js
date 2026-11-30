@@ -542,6 +542,9 @@
       });
 
       if (abortSignal.aborted) {
+        // Navigation may already have finished another route. Restoring here
+        // would put that route's original HTML back and mark it untranslated.
+        if (STATE.abortController !== abortController) return;
         SK.sendLog('info', 'translate', 'translation aborted', { done, total });
         if (STATE.originalHTML.size > 0) {
           STATE.originalHTML.forEach((originalHTML, el) => {
@@ -943,6 +946,7 @@
           ),
         ]);
         if (!response?.ok) throw new Error(response?.error || '未知錯誤');
+        if (signal?.aborted) return;
         totalChars += response.usage?.chars || 0;
         const translations = response.result;
         translations.forEach((tr, j) => {
@@ -1063,6 +1067,7 @@
       });
 
       if (abortSignal.aborted) {
+        if (STATE.abortController !== abortController) return;
         if (STATE.originalHTML.size > 0) {
           STATE.originalHTML.forEach((originalHTML, el) => {
             el.innerHTML = originalHTML;

@@ -1018,4 +1018,109 @@ describe('sticky command failure is shown and reverted', () => {
     expect(translateCalls).toBe(callsAtShortcut);
     releaseSecond();
   });
+
+  test('a late aborted Gemini batch does not restore the next route', async () => {
+    env = createEnv();
+    const p = addParagraph(env);
+    let releaseA;
+    env.window.__SK.collectParagraphs = () => [{ kind: 'element', el: p }];
+    env.window.__SK.translateUnits = () => new Promise((resolve) => {
+      releaseA = () => resolve({ done: 1, failures: [], pageUsage, rpdWarning: false });
+    });
+    env.chrome.runtime.sendMessage.mockImplementation(() => Promise.resolve({ ok: true }));
+    env.chrome.storage.sync.get.mockImplementation(() => Promise.resolve({}));
+    env.window.__SK.SPA_NAV_SETTLE_MS = 60_000;
+    env.window.__SK.RESCAN_DELAYS_MS = [60_000, 60_000];
+
+    const first = env.window.__SK.translatePage({ slot: 1 });
+    const started = await waitForCondition(() => typeof releaseA === 'function');
+    expect(started).toBe(true);
+
+    env.window.history.pushState({}, '', 'https://example.com/route-b');
+    env.shinkansen.testInject(p, 'B 的譯文');
+    env.shinkansen.setTestState({ translated: true, translatedBy: 'gemini' });
+    const routeB = p.innerHTML;
+
+    releaseA();
+    await first;
+    expect(p.innerHTML).toBe(routeB);
+    expect(p.textContent).toContain('B 的譯文');
+    expect(env.shinkansen.getState().translated).toBe(true);
+    expect(env.shinkansen.getState().replacedCount).toBe(1);
+  });
+
+  test('a late aborted Google batch does not inject into or restore the next route', async () => {
+    env = createEnv();
+    const p = addParagraph(env);
+    let releaseA;
+    env.window.__SK.collectParagraphs = () => [{ kind: 'element', el: p }];
+    env.chrome.runtime.sendMessage.mockImplementation((msg) => {
+      if (msg?.type === 'TRANSLATE_BATCH_GOOGLE') {
+        return new Promise((resolve) => {
+          releaseA = () => resolve({ ok: true, result: ['A 的遲到譯文'], usage: { chars: 4 } });
+        });
+      }
+      return Promise.resolve({ ok: true });
+    });
+    env.chrome.storage.sync.get.mockImplementation(() => Promise.resolve({}));
+    env.window.__SK.SPA_NAV_SETTLE_MS = 60_000;
+    env.window.__SK.RESCAN_DELAYS_MS = [60_000, 60_000];
+
+    const first = env.window.__SK.translatePageGoogle({ slot: 3 });
+    const started = await waitForCondition(() => typeof releaseA === 'function');
+    expect(started).toBe(true);
+
+    env.window.history.pushState({}, '', 'https://example.com/route-b-google');
+    env.shinkansen.testInject(p, 'B 的譯文');
+    env.shinkansen.setTestState({ translated: true, translatedBy: 'google' });
+    const routeB = p.innerHTML;
+
+    releaseA();
+    await first;
+    expect(p.innerHTML).toBe(routeB);
+    expect(p.textContent).toContain('B 的譯文');
+    expect(p.textContent).not.toContain('A 的遲到譯文');
+    expect(env.shinkansen.getState().translated).toBe(true);
+    expect(env.shinkansen.getState().replacedCount).toBe(1);
+  });
+
+  test('two navigations waiting on one sticky save translate the latest route once', async () => {
+    env = createEnv();
+    const p = addParagraph(env);
+    let batches = 0;
+    let finishSet;
+    env.window.__SK.collectParagraphs = () => [{ kind: 'element', el: p }];
+    env.window.__SK.translateUnits = async () => {
+      batches += 1;
+      return { done: 1, failures: [], pageUsage, rpdWarning: false };
+    };
+    env.chrome.runtime.sendMessage.mockImplementation((msg) => {
+      if (msg?.type === 'STICKY_SET' && batches === 1) {
+        return new Promise((resolve) => {
+          finishSet = () => resolve({ ok: true });
+        });
+      }
+      return Promise.resolve({ ok: true });
+    });
+    env.chrome.storage.sync.get.mockImplementation(() => Promise.resolve({}));
+    env.window.__SK.SPA_NAV_SETTLE_MS = 0;
+    env.window.__SK.RESCAN_DELAYS_MS = [60_000, 60_000];
+
+    const first = env.window.__SK.translatePage({ slot: 1 });
+    const setPending = await waitForCondition(() => typeof finishSet === 'function');
+    expect(setPending).toBe(true);
+    expect(batches).toBe(1);
+
+    env.window.history.pushState({}, '', 'https://example.com/route-b');
+    env.window.history.pushState({}, '', 'https://example.com/route-c');
+    await new Promise(r => setTimeout(r, 0));
+    await new Promise(r => setTimeout(r, 0));
+    finishSet();
+    await first;
+    const followed = await waitForCondition(() => batches >= 2);
+    expect(followed).toBe(true);
+    await new Promise(r => setImmediate(r));
+    await new Promise(r => setImmediate(r));
+    expect(batches).toBe(2);
+  });
 });

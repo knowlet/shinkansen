@@ -7,6 +7,7 @@
   const STATE = SK.STATE;
 
   let spaLastUrl = location.href;
+  let spaNavGeneration = 0;
   let spaObserver = null;
   let spaObserverDebounceTimer = null;
   let spaObserverRescanCount = 0;
@@ -66,6 +67,7 @@
     const newUrl = location.href;
     if (newUrl === spaLastUrl) return;
     spaLastUrl = newUrl;
+    const generation = ++spaNavGeneration;
     // A restore may be waiting on STICKY_CLEAR. The route epoch only stops
     // that restore from painting the old DOM; the clear result still decides
     // whether this route keeps the saved slot.
@@ -82,6 +84,7 @@
       restoreInFlight,
       writeInFlight,
     ]);
+    if (generation !== spaNavGeneration) return;
 
     // A manual preset on this route may have started or finished during the
     // settle delay. Calling it again would restore the page just translated.
@@ -103,7 +106,9 @@
 
     try {
       const { autoTranslate = false } = await browser.storage.sync.get('autoTranslate');
+      if (generation !== spaNavGeneration) return;
       if (autoTranslate && await SK.isDomainWhitelisted()) {
+        if (generation !== spaNavGeneration) return;
         SK.sendLog('info', 'spa', 'SPA nav: domain in auto-translate list, translating', { url: location.href });
         SK.translatePage();
         return;
