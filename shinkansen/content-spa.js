@@ -72,12 +72,20 @@
     const restoreInFlight = typeof SK.settlePendingRestore === 'function'
       ? SK.settlePendingRestore()
       : null;
+    const writeInFlight = typeof SK.settlePendingStickyWrite === 'function'
+      ? SK.settlePendingStickyWrite()
+      : null;
     resetForSpaNavigation();
 
     await Promise.all([
       new Promise(r => setTimeout(r, SK.SPA_NAV_SETTLE_MS)),
       restoreInFlight,
+      writeInFlight,
     ]);
+
+    // A manual preset on this route may have started or finished during the
+    // settle delay. Calling it again would restore the page just translated.
+    if (STATE.translating || STATE.translated) return;
 
     if (STATE.stickyTranslate) {
       const prevSlot = STATE.stickySlot;

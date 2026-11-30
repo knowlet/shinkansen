@@ -798,6 +798,115 @@ describe('sticky command failure is shown and reverted', () => {
     expect(p.textContent).toContain('Hello world');
   });
 
+  test('a failed clear does not restore the old translation after the URL changes', async () => {
+    env = createEnv();
+    const p = addParagraph(env);
+    env.shinkansen.testInject(p, '舊路由的譯文');
+    env.shinkansen.setTestState({
+      translated: true, stickyTranslate: true, stickySlot: 2,
+    });
+    const routeA = p.innerHTML;
+    let finishClear;
+    let restoreResult;
+    env.chrome.runtime.sendMessage.mockImplementation((msg) => {
+      if (msg?.type === 'STICKY_CLEAR') {
+        return new Promise((resolve) => {
+          finishClear = () => resolve({ ok: false, error: 'quota exceeded' });
+        });
+      }
+      return Promise.resolve({ ok: true });
+    });
+    env.window.addEventListener('shinkansen-debug-response', (e) => {
+      restoreResult = e.detail;
+    });
+
+    restoreViaDebug(env);
+    const clearPending = await waitForCondition(() => typeof finishClear === 'function');
+    expect(clearPending).toBe(true);
+
+    p.textContent = 'route B text';
+    env.setUrl('https://example.com/route-b');
+    finishClear();
+    const settled = await waitForCondition(() => restoreResult != null);
+    expect(settled).toBe(true);
+    expect(p.textContent).toBe('route B text');
+    expect(p.innerHTML).not.toBe(routeA);
+    expect(env.shinkansen.getState().translated).toBe(false);
+    expect(env.shinkansen.getState()).toMatchObject({
+      stickyTranslate: true, stickySlot: 2,
+    });
+  });
+
+  test('a manual preset finished during navigation is not restored by the timer', async () => {
+    env = createEnv();
+    const p = addParagraph(env);
+    let clears = 0;
+    env.chrome.runtime.sendMessage.mockImplementation((msg) => {
+      if (msg?.type === 'STICKY_CLEAR') clears += 1;
+      return Promise.resolve({ ok: true });
+    });
+    env.window.__SK.SPA_NAV_SETTLE_MS = 0;
+    const presetCalls = [];
+    const origPreset = env.window.__SK.handleTranslatePreset;
+    env.window.__SK.handleTranslatePreset = (slot) => {
+      presetCalls.push(slot);
+      return origPreset(slot);
+    };
+
+    env.window.history.pushState({}, '', 'https://example.com/manual');
+    env.shinkansen.testInject(p, '手動譯文');
+    env.shinkansen.setTestState({
+      translated: true, stickyTranslate: true, stickySlot: 3,
+    });
+    await new Promise(r => setTimeout(r, 0));
+    expect(presetCalls).toEqual([]);
+    expect(clears).toBe(0);
+    expect(p.textContent).toContain('手動譯文');
+    expect(env.shinkansen.getState()).toMatchObject({
+      translated: true, stickyTranslate: true, stickySlot: 3,
+    });
+  });
+
+  test('a failed preset save after navigation does not translate the rejected slot', async () => {
+    env = createEnv();
+    const p = addParagraph(env);
+    stubGemini(env, p);
+    env.shinkansen.setTestState({
+      translated: false, stickyTranslate: true, stickySlot: 2,
+    });
+    let finishSet;
+    const sets = [];
+    env.chrome.runtime.sendMessage.mockImplementation((msg) => {
+      if (msg?.type === 'STICKY_SET') {
+        sets.push(msg.payload?.slot);
+        return new Promise((resolve) => {
+          finishSet = () => resolve({ ok: false, error: 'quota exceeded' });
+        });
+      }
+      return Promise.resolve({ ok: true });
+    });
+    env.chrome.storage.sync.get.mockImplementation(() => Promise.resolve({}));
+    env.window.__SK.SPA_NAV_SETTLE_MS = 0;
+    env.window.__SK.RESCAN_DELAYS_MS = [60_000, 60_000];
+    const presetCalls = [];
+    env.window.__SK.handleTranslatePreset = (slot) => { presetCalls.push(slot); };
+
+    const translating = env.window.__SK.translatePage({ slot: 3 });
+    const setPending = await waitForCondition(() => typeof finishSet === 'function');
+    expect(setPending).toBe(true);
+    expect(env.shinkansen.getState().stickySlot).toBe(3);
+
+    env.window.history.pushState({}, '', 'https://example.com/after-set');
+    finishSet();
+    await translating;
+    await new Promise(r => setTimeout(r, 0));
+    expect(presetCalls).toEqual([2]);
+    expect(sets).toEqual([3]);
+    expect(env.shinkansen.getState()).toMatchObject({
+      stickyTranslate: true, stickySlot: 2,
+    });
+  });
+
   test('a finished Gemini translation does not clear a translation the next route started', async () => {
     env = createEnv();
     const p = addParagraph(env);
@@ -832,6 +941,9 @@ describe('sticky command failure is shown and reverted', () => {
     expect(env.window.__SK.STATE.translating).toBe(true);
 
     env.window.history.pushState({}, '', 'https://example.com/next');
+    // The route reset releases the old controller. A manual translation can
+    // start while the old STICKY_SET is still in flight.
+    env.window.__SK.translatePage({ slot: 1 });
     const restarted = await waitForCondition(() => (
       translateCalls === 2 && env.window.__SK.STATE.translating
     ));
@@ -886,6 +998,7 @@ describe('sticky command failure is shown and reverted', () => {
     expect(env.window.__SK.STATE.translating).toBe(true);
 
     env.window.history.pushState({}, '', 'https://example.com/google-next');
+    env.window.__SK.translatePageGoogle({ slot: 3 });
     const restarted = await waitForCondition(() => (
       translateCalls === 2 && env.window.__SK.STATE.translating
     ));

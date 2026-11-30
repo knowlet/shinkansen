@@ -689,9 +689,19 @@
   let committedSticky = { stickyTranslate: false, stickySlot: null };
   // Bumped when CLEAR succeeds, so a late SET success cannot resurrect it.
   let stickyClearGeneration = 0;
+  // Sticky writes are separate from stickyUiEpoch. Navigation bumps the DOM
+  // epoch so an old snapshot is not painted, but a failed STICKY_SET must
+  // still roll back to the last saved slot.
+  let stickyWriteEpoch = 0;
+  let committedWriteEpoch = 0;
+  let pendingStickyWrite = null;
 
   SK.invalidatePendingStickyRollback = function invalidatePendingStickyRollback() {
     stickyUiEpoch += 1;
+  };
+
+  SK.settlePendingStickyWrite = function settlePendingStickyWrite() {
+    return pendingStickyWrite;
   };
 
   async function settlePendingRestore() {
@@ -728,25 +738,39 @@
   // slot 為 null 時只開本頁續翻，不寫背景。有 slot 才送 STICKY_SET。
   async function commitStickySet(slot) {
     const epoch = ++stickyUiEpoch;
+    const writeEpoch = ++stickyWriteEpoch;
     const clearGen = stickyClearGeneration;
     STATE.stickyTranslate = true;
     STATE.stickySlot = slot ?? null;
     if (slot == null) {
-      if (clearGen === stickyClearGeneration) {
+      if (clearGen === stickyClearGeneration && writeEpoch >= committedWriteEpoch) {
         committedSticky = { stickyTranslate: true, stickySlot: null };
+        committedWriteEpoch = writeEpoch;
       }
       return { ok: true };
     }
-    const result = await sendStickyCommand({ type: 'STICKY_SET', payload: { slot } });
-    if (result.ok && clearGen === stickyClearGeneration) {
-      committedSticky = { stickyTranslate: true, stickySlot: slot };
-    }
-    if (epoch !== stickyUiEpoch) return { ok: true, stale: true };
-    if (!result.ok) {
-      STATE.stickyTranslate = committedSticky.stickyTranslate;
-      STATE.stickySlot = committedSticky.stickySlot;
-    }
-    return result;
+    const run = (async () => {
+      const result = await sendStickyCommand({ type: 'STICKY_SET', payload: { slot } });
+      if (result.ok && clearGen === stickyClearGeneration && writeEpoch >= committedWriteEpoch) {
+        committedSticky = { stickyTranslate: true, stickySlot: slot };
+        committedWriteEpoch = writeEpoch;
+      }
+      // A newer sticky write owns STATE. A DOM-epoch change, such as SPA
+      // navigation, does not: the rejected slot must not be left in place.
+      if (!result.ok && clearGen === stickyClearGeneration && writeEpoch === stickyWriteEpoch) {
+        STATE.stickyTranslate = committedSticky.stickyTranslate;
+        STATE.stickySlot = committedSticky.stickySlot;
+      }
+      if (writeEpoch !== stickyWriteEpoch || epoch !== stickyUiEpoch) {
+        return { ok: !!result.ok, stale: true, error: result.error };
+      }
+      return result;
+    })();
+    const tracked = run.finally(() => {
+      if (pendingStickyWrite === tracked) pendingStickyWrite = null;
+    });
+    pendingStickyWrite = tracked;
+    return tracked;
   }
 
   function captureStickySurface() {
@@ -809,6 +833,7 @@
 
   async function performRestore() {
     const epoch = ++stickyUiEpoch;
+    const restoreUrl = location.href;
     const wasEditing = editModeActive;
     const snapshot = captureStickySurface();
     const rescanWasActive = rescanActive;
@@ -831,7 +856,11 @@
     // whether the saved slot should translate that page.
     // v1.4.11: 清除跨 tab sticky（只影響當前 tab，不影響樹中其他 tab）
     const cleared = await sendStickyCommand({ type: 'STICKY_CLEAR' });
-    if (epoch !== stickyUiEpoch) {
+    // Navigation bumps the epoch. A site can also change the URL, and reuse
+    // the same paragraph, before the URL poll notices. Either one means this
+    // snapshot is the previous route. The clear result is applied either way.
+    const routeMoved = epoch !== stickyUiEpoch || location.href !== restoreUrl;
+    if (routeMoved) {
       if (cleared.ok) {
         stickyServicesWanted = false;
         stickyClearGeneration += 1;
@@ -839,6 +868,9 @@
         STATE.stickyTranslate = false;
         STATE.stickySlot = null;
         browser.runtime.sendMessage({ type: 'CLEAR_BADGE' }).catch(() => {});
+      } else {
+        STATE.stickyTranslate = committedSticky.stickyTranslate;
+        STATE.stickySlot = committedSticky.stickySlot;
       }
       return { ok: false, stale: true, error: cleared.ok ? 'superseded' : cleared.error };
     }
