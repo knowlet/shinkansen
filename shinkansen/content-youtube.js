@@ -412,11 +412,47 @@
   //   （不用 \n 串接，避免 LLM 誤輸出 literal \n 字串進譯文）
   //   翻完後第一個 key 存完整合併譯文，其餘 key 存空字串讓 DOM segment 視覺消失
 
+  function cueOccurrences(segs, preserve) {
+    const occurrences = [];
+    if (!preserve) {
+      for (const seg of segs) occurrences.push({ keys: [seg.normText], startMs: seg.startMs || 0 });
+      return occurrences;
+    }
+    let i = 0;
+    while (i < segs.length) {
+      const seg = segs[i];
+      if (seg.groupId != null) {
+        const group = [seg];
+        let j = i + 1;
+        while (j < segs.length && segs[j].groupId === seg.groupId) {
+          group.push(segs[j]);
+          j++;
+        }
+        occurrences.push({
+          keys: group.map(s => s.normText),
+          startMs: group[0].startMs || 0,
+        });
+        i = j;
+      } else {
+        occurrences.push({ keys: [seg.normText], startMs: seg.startMs || 0 });
+        i++;
+      }
+    }
+    return occurrences;
+  }
+
+  // 軌道上的每一次出現都有自己的時間。相同的行序共用一份譯文。
+  function indexTrackCues(segs, preserve) {
+    for (const occ of cueOccurrences(segs, preserve)) {
+      rememberCue(occ.startMs, occ.keys, linesForKeys(occ.keys));
+    }
+  }
+
   function buildTranslationUnits(segs, preserve) {
     const units = [];
     const seenUnits = new Set();
     const pushUnit = (unit) => {
-      // 去重的是整組翻譯單位，不是單位裡的某一行。
+      // 送出的請求按行序去重。每一次出現仍留在 cue 索引裡。
       const id = unit.keys.join('\n');
       if (seenUnits.has(id)) return;
       seenUnits.add(id);
@@ -478,6 +514,7 @@
       translatingWindows: new Set(),
       completedUnits: new Set(),
       pendingQueue: new Map(),
+      inFlightKeys: new Set(),
       flushing: false,
       flushTimer: null,
     };
@@ -595,6 +632,41 @@
     return true;
   }
 
+  function linesForKeys(keys) {
+    const YT = SK.YT;
+    const found = (YT.cues || []).find(cue => cue.lines && sameCueKeys(cue.keys, keys));
+    if (found) return found.lines.slice();
+    if (keys.length === 1 && YT.captionMap.has(keys[0])) return [YT.captionMap.get(keys[0])];
+    const grouped = YT.groupDisplays?.get(keys.join('\n'));
+    if (grouped?.lines) return grouped.lines.slice();
+    return null;
+  }
+
+  function rememberCue(startMs, keys, lines) {
+    const YT = SK.YT;
+    if (!YT.cues) YT.cues = [];
+    const existing = YT.cues.find(cue => cue.startMs === startMs && sameCueKeys(cue.keys, keys));
+    if (existing) {
+      if (lines) existing.lines = lines;
+      return existing;
+    }
+    const cue = { startMs, keys: keys.slice(), lines: lines || null };
+    YT.cues.push(cue);
+    return cue;
+  }
+
+  function publishCueLines(keys, lines, startMs) {
+    const YT = SK.YT;
+    if (!YT.cues) YT.cues = [];
+    let matched = false;
+    for (const cue of YT.cues) {
+      if (!sameCueKeys(cue.keys, keys)) continue;
+      cue.lines = lines;
+      matched = true;
+    }
+    if (!matched) rememberCue(startMs, keys, lines);
+  }
+
   function storeUnitTranslation(session, unit, rawTrans) {
     if (!sessionIsCurrent(session)) return;
     const YT = SK.YT;
@@ -609,12 +681,8 @@
       // 多行的空白行不進 captionMap，否則之後單獨出現的同一行會被當成已經翻完。
       YT.groupDisplays.set(unitId(unit), { keys: unit.keys.slice(), lines });
     }
-    if (!YT.cues) YT.cues = [];
     const startMs = Number.isFinite(unit.startMs) ? unit.startMs : 0;
-    const keys = unit.keys.slice();
-    const existing = YT.cues.find(cue => cue.startMs === startMs && sameCueKeys(cue.keys, keys));
-    if (existing) existing.lines = lines;
-    else YT.cues.push({ startMs, keys, lines });
+    publishCueLines(unit.keys, lines, startMs);
     session.completedUnits.add(unitId(unit));
   }
 
@@ -761,6 +829,8 @@
       const windowSegs = YT.rawSegments.filter(
         s => s.startMs >= windowStartMs && s.startMs < windowEndMs
       );
+      const preserve = true; // v1.2.38 起固定開啟，已移除設定頁 toggle
+      if (windowSegs.length > 0) indexTrackCues(windowSegs, preserve);
 
       SK.sendLog('info', 'youtube', 'translateWindow start', {
         windowStartMs, windowEndMs, segCount: windowSegs.length,
@@ -774,7 +844,6 @@
       }
       _debugUpdate(`翻譯視窗 ${Math.round(windowStartMs/1000)}–${Math.round(windowEndMs/1000)}s（${windowSegs.length} 條）`);
 
-      const preserve = true; // v1.2.38 起固定開啟，已移除設定頁 toggle
       const allUnits = windowSegs.length > 0 ? buildTranslationUnits(windowSegs, preserve) : [];
       if (allUnits.length > 0) {
         await dispatchUnits(session, allUnits, windowStartMs, config);
@@ -838,12 +907,14 @@
     const YT = SK.YT;
     // v1.2.54: 移除 translating guard — translateWindowFrom 內部用 translatingWindows Set 防重入，
     // 讓 timeupdate 可在當前視窗翻譯進行中提前啟動下一個視窗（消除英文字幕間隙）
-    if (!YT.active || YT.rawSegments.length === 0) return;
+    if (!YT.active) return;
 
     const video = YT.videoEl;
     if (!video) return;
     clearCaptionFailureIfOutside(video.currentTime * 1000);
     refreshVisibleCaptions(true);
+    // 沒有軌道時仍要重畫。排下一個視窗才需要字幕資料。
+    if (YT.rawSegments.length === 0) return;
 
     const config = YT.config || DEFAULT_YT_CONFIG;
     // v1.2.44: effectiveLookaheadMs 取設定值與自適應值的較大者。
@@ -897,17 +968,18 @@
 
   function onVideoSeeked() {
     const YT = SK.YT;
-    if (!YT.active || YT.rawSegments.length === 0) return;
+    if (!YT.active) return;
     const video = YT.videoEl;
     if (!video) return;
 
     const currentMs    = video.currentTime * 1000;
+    clearCaptionFailureIfOutside(currentMs);
+    refreshVisibleCaptions(true);
+    if (YT.rawSegments.length === 0) return;
+
     const config       = YT.config || DEFAULT_YT_CONFIG;
     const windowSizeMs = (config.windowSizeS || 30) * 1000;
     const newWindowStart = Math.floor(currentMs / windowSizeMs) * windowSizeMs;
-
-    clearCaptionFailureIfOutside(currentMs);
-    refreshVisibleCaptions(true);
 
     // 不論向前或向後，一律重設翻譯起點（向後拖時讓 buffer 顯示回到合理值）
     YT.translatedUpToMs = newWindowStart;
@@ -1029,7 +1101,7 @@
     let past = null;
     let future = null;
     for (const cue of cues) {
-      if (!cue.lines || !cue.keys) continue;
+      if (!cue.keys || !cue.keys.length) continue;
       if (cue.startMs <= nowMs) {
         if (past == null || cue.startMs > past) past = cue.startMs;
       } else if (future == null || cue.startMs < future) future = cue.startMs;
@@ -1096,6 +1168,9 @@
 
   function queueCaptionMiss(el, key) {
     if (!key || !SK.YT.config?.onTheFly) return;
+    const session = activeTranslationSession;
+    if (!sessionIsCurrent(session)) return;
+    if (session.inFlightKeys.has(key) || SK.YT.captionMap.has(key)) return;
     const original = el.dataset.skSource || el.textContent.trim();
     if (!_debugMissedKeys.has(key)) SK.YT.onTheFlyTotal++;
     if (SK.YT.config?.debugToast && !_debugMissedKeys.has(key)) {
@@ -1107,8 +1182,6 @@
         rawSegCount: SK.YT.rawSegments.length,
       });
     }
-    const session = activeTranslationSession;
-    if (!sessionIsCurrent(session)) return;
     if (!session.pendingQueue.has(key)) session.pendingQueue.set(key, []);
     const queued = session.pendingQueue.get(key);
     if (!queued.includes(el)) queued.push(el);
@@ -1125,7 +1198,8 @@
     const keys = lines.map(line => (line && line.key) || '');
     const nowMs = (SK.YT.videoEl?.currentTime || 0) * 1000;
     const match = matchActiveCue(keys, nowMs);
-    const hold = !!(match && match.partial);
+    // 這次出現還沒拿到共用譯文時，不要改畫更早的另一條。
+    const hold = !!(match && (match.partial || !match.cue.lines));
     spans.forEach((el, index) => {
       const line = lines[index];
       let translated;
@@ -1162,7 +1236,20 @@
 
     const queue = new Map(session.pendingQueue);
     session.pendingQueue.clear();
-    const texts = Array.from(queue.keys());
+    const texts = [];
+    for (const key of queue.keys()) {
+      if (session.inFlightKeys.has(key) || YT.captionMap.has(key)) continue;
+      session.inFlightKeys.add(key);
+      texts.push(key);
+    }
+    if (texts.length === 0) {
+      session.flushing = false;
+      if (sessionIsCurrent(session)) refreshVisibleCaptions();
+      if (sessionIsCurrent(session) && session.pendingQueue.size > 0) {
+        scheduleOnTheFlyFlush(session, 100);
+      }
+      return;
+    }
 
     if (YT.config?.debugToast) {
       SK.sendLog('info', 'youtube-debug', 'flushOnTheFly batch', {
@@ -1192,6 +1279,7 @@
     } catch (err) {
       SK.sendLog('warn', 'youtube', 'on-the-fly flush error', { error: err.message });
     } finally {
+      for (const key of texts) session.inFlightKeys.delete(key);
       session.flushing = false;
     }
 
@@ -1279,11 +1367,21 @@
 
   // ─── 停止 ─────────────────────────────────────────────────
 
+  function restorePaintedCaptions() {
+    document.querySelectorAll('.ytp-caption-segment').forEach((el) => {
+      const line = SK.YT.captionLines?.get(el);
+      if (!line || line.painted == null) return;
+      if ((el.textContent || '').trim() !== line.painted) return;
+      el.textContent = line.source || '';
+    });
+  }
+
   function stopYouTubeTranslation() {
     const YT = SK.YT;
     clearTimeout(YT.batchTimer);
     YT.batchTimer = null;
     if (YT.observer) { YT.observer.disconnect(); YT.observer = null; }
+    restorePaintedCaptions();
     if (YT.videoEl) {
       YT.videoEl.removeEventListener('timeupdate',  onVideoTimeUpdate);
       YT.videoEl.removeEventListener('seeked',      onVideoSeeked);    // v1.3.1: 補漏
