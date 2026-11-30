@@ -27,7 +27,8 @@
     STATE.translatedHTML.clear();
     STATE.cache.clear();
     STATE.translated = false;
-    SK.clearSessionFailures();
+    STATE.translatedBy = null;
+    SK.retirePageTranslation();
     STATE._glossaryPromise = null;
     browser.runtime.sendMessage({ type: 'CLEAR_BADGE' }).catch(() => {});
     SK.hideToast();
@@ -196,8 +197,9 @@
     return restored;
   };
 
-  // 失敗記在區塊元素上。childList 的目標是父元素，新增的常常是文字節點，
-  // 所以要比對這次變動碰到的節點，以及它們的兄弟，再往上看區塊。
+  // 失敗記在 fragment 上，外層的弱鍵是它的區塊。childList 的目標是父元素，
+  // 新增的常常是文字節點，所以要比對這次變動碰到的節點和它們的兄弟。
+  // 同一次 callback 裡，每個碰到的區塊只收集一次，而且只收集那個區塊。
   function nodesTouchedByMutation(mutation) {
     const nodes = [];
     const push = (node) => { if (node) nodes.push(node); };
@@ -213,33 +215,40 @@
     return nodes;
   }
 
-  function failedBlockTextChanged(node) {
+  function failedTextsChanged(mutations) {
     const failed = STATE.sessionFailures;
-    if (!failed || !node) return false;
-    let el = node.nodeType === 1 ? node : node.parentElement;
-    while (el) {
-      if (failed.has(el)) {
-        const recorded = failed.get(el);
-        const live = SK.blockRequestTexts(el);
-        if (!live.has(recorded)) return true;
+    if (!failed || typeof SK.collectParagraphs !== 'function') return false;
+    const blocks = new Set();
+    for (const mutation of mutations) {
+      if (mutation.type !== 'characterData' && mutation.type !== 'childList') continue;
+      for (const node of nodesTouchedByMutation(mutation)) {
+        let el = node.nodeType === 1 ? node : node.parentElement;
+        while (el) {
+          if (failed.has(el)) blocks.add(el);
+          el = el.parentElement || null;
+        }
       }
-      el = el.parentElement || null;
+    }
+    for (const block of blocks) {
+      const records = failed.get(block);
+      if (!records) continue;
+      const units = SK.collectParagraphs(block, null, { scoped: true });
+      for (const unit of units) {
+        if (SK.failureBlock(unit) !== block) continue;
+        const key = SK.failureKey(unit);
+        if (!key) continue;
+        const recorded = records.get(key);
+        if (recorded !== undefined && recorded !== SK.unitRequestText(unit)) return true;
+      }
     }
     return false;
-  }
-
-  function failedParagraphTextChanged(mutation) {
-    if (!STATE.sessionFailures) return false;
-    if (mutation.type !== 'characterData' && mutation.type !== 'childList') return false;
-    return nodesTouchedByMutation(mutation).some(failedBlockTextChanged);
   }
 
   function onSpaObserverMutations(mutations) {
     if (!STATE.translated) { stopSpaObserver(); return; }
     if (spaObserverRescanCount >= SK.SPA_OBSERVER_MAX_RESCANS) return;
 
-    const hasNewContent = mutations.some(m =>
-      failedParagraphTextChanged(m) ||
+    const hasNewContent = failedTextsChanged(mutations) || mutations.some(m =>
       (m.type === 'childList' && m.addedNodes.length > 0 &&
       // 排除已翻譯節點內部的變動
       !(m.target.nodeType === 1 && m.target.closest?.('[data-shinkansen-translated]')) &&

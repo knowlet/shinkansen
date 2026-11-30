@@ -160,16 +160,16 @@
 
   // ─── collectParagraphs ────────────────────────────────
 
-  SK.collectParagraphs = function collectParagraphs(root, stats) {
+  SK.collectParagraphs = function collectParagraphs(root, stats, options) {
     root = root || document.body;
     stats = stats || null;
+    const scoped = !!(options && options.scoped);
 
     const results = [];
     const seen = new Set();
     const fragmentExtracted = new Set();
 
-    const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT, {
-      acceptNode(el) {
+    function classify(el) {
         if (SK.HARD_EXCLUDE_TAGS.has(el.tagName)) {
           if (stats) stats.hardExcludeTag = (stats.hardExcludeTag || 0) + 1;
           return NodeFilter.FILTER_REJECT;
@@ -323,13 +323,25 @@
         }
         if (stats) stats.acceptedByWalker = (stats.acceptedByWalker || 0) + 1;
         return NodeFilter.FILTER_ACCEPT;
-      },
+    }
+
+    // TreeWalker 不會走訪 root。區塊自己就是段落時，要先分類它。
+    if (scoped && root && root.nodeType === 1 && classify(root) === NodeFilter.FILTER_ACCEPT) {
+      results.push({ kind: 'element', el: root });
+      seen.add(root);
+    }
+
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT, {
+      acceptNode: classify,
     });
     let node;
     while ((node = walker.nextNode())) {
       results.push({ kind: 'element', el: node });
       seen.add(node);
     }
+
+    // 觀察單一失敗區塊時不跑整頁 selector。那些查詢跟這個區塊無關。
+    if (scoped) return results;
 
     // 補抓 selector 指定的特殊元素
     document.querySelectorAll(SK.INCLUDE_BY_SELECTOR).forEach(el => {

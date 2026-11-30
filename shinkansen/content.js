@@ -719,7 +719,7 @@
     STATE.translatedHTML.clear();
     STATE.translated = false;
     STATE.translatedBy = null;  // v1.4.0
-    SK.clearSessionFailures();
+    SK.retirePageTranslation();
     STATE.stickyTranslate = false;
     STATE.stickySlot = null;    // v1.4.12
     browser.runtime.sendMessage({ type: 'CLEAR_BADGE' }).catch(() => {});
@@ -810,8 +810,12 @@
   };
 
   // 自動 rescan 只走使用者這次選的引擎。translatedBy 還沒定時不送 Gemini。
+  // session 在送出前讀一次。還原或 SPA 導航會把它清掉，晚到的成功就不能再寫。
   SK.translateSessionUnits = async function translateSessionUnits(units, options) {
     const session = STATE.pageTranslation;
+    if (!pageTranslationIsCurrent(session)) {
+      return { done: 0, total: units.length, failures: [] };
+    }
     const owned = { ...(options || {}), session };
     if (STATE.translatedBy === 'google') return SK.translateUnitsGoogle(units, owned);
     if (STATE.translatedBy === 'gemini') return SK.translateUnits(units, owned);

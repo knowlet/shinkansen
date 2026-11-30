@@ -35,18 +35,36 @@ if (window.__shinkansen_loaded) {
     // v1.4.12: 記錄本次翻譯使用的 preset slot（1/2/3），供 SPA 導航續翻 + 跨 tab sticky 用。
     // null = 非 preset 觸發（例如 autoTranslate 白名單、popup 按鈕舊路徑）。
     stickySlot: null,
-    // 這次翻譯失敗的段落。key 是區塊元素（弱引用），value 是最近一次
-    // 送出的原文。不記文字節點：父元素還活著時，那些節點和子樹會被留住。
+    // 這次翻譯失敗的段落。key 是區塊元素（弱引用）。value 是另一張弱表：
+    // fragment 用它的起點節點，一般段落用元素本身，value 是送出的原文。
+    // 弱表不會把卸下的節點留在還活著的父元素上。
     sessionFailures: new WeakMap(),
+    pageTranslation: null,
   };
 
-  // 失敗記在區塊上，不記在某個文字節點或一段兄弟範圍上。
-  // fragment 的區塊是它的容器；一般段落的區塊就是該元素。
+  // 還原和 SPA 導航結束這一輪。進行中的 rescan 沒有 abort signal，
+  // 送出和寫入都要看這個物件還在不在。
+  SK.retirePageTranslation = function retirePageTranslation() {
+    SK.STATE.pageTranslation = null;
+    SK.STATE.sessionFailures = new WeakMap();
+  };
+
+  // 觀察和收集用的區塊。fragment 是它的容器，一般段落就是該元素。
   SK.failureBlock = function failureBlock(unit) {
     if (!unit) return null;
-    if (unit.el && unit.el.nodeType === 1) return unit.el;
-    const parent = unit.startNode && unit.startNode.parentElement;
-    return parent && parent.nodeType === 1 ? parent : null;
+    if (unit.kind === 'fragment') {
+      if (unit.el && unit.el.nodeType === 1) return unit.el;
+      const parent = unit.startNode && unit.startNode.parentElement;
+      return parent && parent.nodeType === 1 ? parent : null;
+    }
+    return unit.el && unit.el.nodeType === 1 ? unit.el : null;
+  };
+
+  // 失敗紀錄的身份是這一個 fragment，不是整個容器。
+  SK.failureKey = function failureKey(unit) {
+    if (!unit) return null;
+    if (unit.kind === 'fragment') return unit.startNode || null;
+    return unit.el && unit.el.nodeType === 1 ? unit.el : null;
   };
 
   // 與 translateUnits / translateUnitsGoogle 送出前的序列化相同，用來比對失敗時的原文。
@@ -63,16 +81,26 @@ if (window.__shinkansen_loaded) {
     return SK.serializeWithPlaceholders(el).text;
   };
 
+  function failureRecords(session, block, create) {
+    let records = session.get(block);
+    if (!records && create) {
+      records = new WeakMap();
+      session.set(block, records);
+    }
+    return records || null;
+  }
+
   SK.recordSessionFailures = function recordSessionFailures(units, texts, session) {
     // 結束的 session 晚到的失敗不能寫進現在這張表。
     if (!session || session !== SK.STATE.sessionFailures) return;
     const list = units || [];
     for (let i = 0; i < list.length; i++) {
       const block = SK.failureBlock(list[i]);
+      const key = SK.failureKey(list[i]);
       const text = texts?.[i];
-      // 卸下的區塊不再登記。同一區塊只留最新的一次原文，不把舊端點堆上去。
-      if (!block || !block.isConnected || typeof text !== 'string') continue;
-      session.set(block, text);
+      // 卸下的區塊或起點不再登記。同一 fragment 只留最新的一次原文。
+      if (!block || !key || !block.isConnected || !key.isConnected || typeof text !== 'string') continue;
+      failureRecords(session, block, true).set(key, text);
     }
   };
 
@@ -81,7 +109,12 @@ if (window.__shinkansen_loaded) {
     const list = units || [];
     for (let i = 0; i < list.length; i++) {
       const block = SK.failureBlock(list[i]);
-      if (block) session.delete(block);
+      const key = SK.failureKey(list[i]);
+      if (!block || !key) continue;
+      const records = failureRecords(session, block, false);
+      if (!records) continue;
+      records.delete(key);
+      if (key === block) session.delete(block);
     }
   };
 
@@ -89,25 +122,16 @@ if (window.__shinkansen_loaded) {
     SK.STATE.sessionFailures = new WeakMap();
   };
 
-  SK.blockRequestTexts = function blockRequestTexts(block) {
-    const texts = new Set();
-    if (!block) return texts;
-    const parent = block.parentElement || block;
-    if (typeof SK.collectParagraphs === 'function') {
-      for (const unit of SK.collectParagraphs(parent)) {
-        if (SK.failureBlock(unit) === block) texts.add(SK.unitRequestText(unit));
-      }
-    }
-    return texts;
-  };
-
   SK.excludeSessionFailures = function excludeSessionFailures(units) {
     const failed = SK.STATE.sessionFailures;
     if (!failed) return units;
     return units.filter(unit => {
       const block = SK.failureBlock(unit);
-      if (!block) return true;
-      const recorded = failed.get(block);
+      const key = SK.failureKey(unit);
+      if (!block || !key) return true;
+      const records = failed.get(block);
+      if (!records) return true;
+      const recorded = records.get(key);
       if (recorded === undefined) return true;
       return SK.unitRequestText(unit) !== recorded;
     });
