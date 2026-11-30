@@ -626,7 +626,8 @@
         SK.sendLog('error', 'youtube', 'window translation failed', { error: message });
         // 失敗視窗不記 coverage、不加 translatedWindows，之後 seek 回來才會重試。
         // 正在看的視窗停掉「翻譯中…」與其 250ms 定位計時器，並把錯誤留在畫面上。
-        if (windowIsOnScreen(windowStartMs, windowEndMs)) showCaptionFailure(message);
+        // 使用者已停止時不要把提示畫回來。
+        if (YT.active && windowIsOnScreen(windowStartMs, windowEndMs)) showCaptionFailure(message);
         return;
       }
       }
