@@ -260,6 +260,7 @@
     captionMapCoverageUpToMs: 0,   // v1.2.46: 實際翻過最遠的位置（僅供 debug 顯示）
     translatedWindows:    new Set(), // v1.2.48: 精確記錄已翻視窗的 windowStartMs 集合
     groupDisplays:        new Map(), // 多行單位 id → { keys, lines }。第二行以後的空白只放這裡，不進 captionMap
+    cues:             [],    // { startMs, keys, lines }。畫面上的每一行用它在視窗裡的位置對上，不靠文字搜尋
     onTheFlyTotal:            0,   // 本 session 累計落入 on-the-fly 的字幕條數
     firstBatchSize:           8,   // v1.2.50: 最近一次視窗實際使用的首批大小（debug 用）
     lastLeadMs:               0,   // v1.2.50: 最近一次視窗起點距影片位置的 ms（負數=緊急）
@@ -422,7 +423,7 @@
       units.push(unit);
     };
     if (!preserve) {
-      for (const seg of segs) pushUnit({ text: seg.text, keys: [seg.normText] });
+      for (const seg of segs) pushUnit({ text: seg.text, keys: [seg.normText], startMs: seg.startMs || 0 });
       return units;
     }
     let i = 0;
@@ -436,10 +437,14 @@
           group.push(segs[j]);
           j++;
         }
-        pushUnit({ text: group.map(s => s.text).join(' '), keys: group.map(s => s.normText) });
+        pushUnit({
+          text: group.map(s => s.text).join(' '),
+          keys: group.map(s => s.normText),
+          startMs: group[0].startMs || 0,
+        });
         i = j;
       } else {
-        pushUnit({ text: seg.text, keys: [seg.normText] });
+        pushUnit({ text: seg.text, keys: [seg.normText], startMs: seg.startMs || 0 });
         i++;
       }
     }
@@ -480,6 +485,7 @@
     SK.YT.translatingWindows = session.translatingWindows;
     SK.YT.pendingQueue = session.pendingQueue;
     SK.YT.groupDisplays = new Map();
+    SK.YT.cues = [];
     return session;
   }
 
@@ -575,24 +581,39 @@
     return { ready, deferred };
   }
 
-  // «N» 是 Gemini 多段序號。只剩這個標記、或空白，都不是這句的譯文。
+  // 序號標記只在 Gemini parser 去掉一次。這裡只看去掉空白之後還有沒有譯文。
+  // Google 沒有這個標記，譯文本身若是「«1984»」要留著。
   function subtitleTranslationText(raw) {
     if (typeof raw !== 'string') return '';
-    return raw.trim().replace(/^«\d+»\s*/, '').trim();
+    return raw.trim();
+  }
+
+  function sameCueKeys(a, b) {
+    if (!a || !b || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+    return true;
   }
 
   function storeUnitTranslation(session, unit, rawTrans) {
     if (!sessionIsCurrent(session)) return;
     const YT = SK.YT;
+    const lines = unit.keys.length <= 1
+      ? [rawTrans]
+      : unit.keys.map((_, index) => (index === 0
+        ? rawTrans.replace(/\\n/g, ' ').replace(/\n/g, ' ').trim()
+        : ''));
     if (unit.keys.length <= 1) {
       YT.captionMap.set(unit.keys[0], rawTrans);
     } else {
-      // 多行合併顯示放在 groupDisplays。第二行以後的空白不能寫進 captionMap，
-      // 否則之後單獨出現的同一行會被當成已經翻完。
-      const merged = rawTrans.replace(/\\n/g, ' ').replace(/\n/g, ' ').trim();
-      const lines = unit.keys.map((_, index) => (index === 0 ? merged : ''));
+      // 多行的空白行不進 captionMap，否則之後單獨出現的同一行會被當成已經翻完。
       YT.groupDisplays.set(unitId(unit), { keys: unit.keys.slice(), lines });
     }
+    if (!YT.cues) YT.cues = [];
+    const startMs = Number.isFinite(unit.startMs) ? unit.startMs : 0;
+    const keys = unit.keys.slice();
+    const existing = YT.cues.find(cue => cue.startMs === startMs && sameCueKeys(cue.keys, keys));
+    if (existing) existing.lines = lines;
+    else YT.cues.push({ startMs, keys, lines });
     session.completedUnits.add(unitId(unit));
   }
 
@@ -667,14 +688,13 @@
             if (!translated && (still[j].text || '').trim()) continue;
             storeUnitTranslation(session, still[j], translated);
           }
-          const domSegs = document.querySelectorAll('.ytp-caption-segment');
-          domSegs.forEach(replaceSegmentEl);
+          refreshVisibleCaptions();
           SK.sendLog('info', 'youtube', 'batch done', {
             batchIdx: b,
             batchSize: still.length,
             elapsedMs: elapsed,
             sessionOffsetMs: Date.now() - YT.sessionStartTime,
-            domSegmentCount: domSegs.length,
+            domSegmentCount: document.querySelectorAll('.ytp-caption-segment').length,
             captionMapSize: YT.captionMap.size,
           });
         })
@@ -952,83 +972,83 @@
     }
   }
 
-  function captionLineKey(el) {
-    const live = el.textContent.trim();
+  function rememberCaptionSource(el) {
+    const live = (el.textContent || '').trim();
     const shown = el.dataset.skShown;
-    if (live && live !== shown && !RE_CJK.test(live)) el.dataset.skOrig = normText(live);
+    if (live && live !== shown && !RE_CJK.test(live)) {
+      el.dataset.skOrig = normText(live);
+      el.dataset.skSource = live;
+    }
     return el.dataset.skOrig || '';
   }
 
-  // 多行群組整組都在畫面上時，用 groupDisplays（含第二行的空白）。
-  // 單獨一行則用 captionMap，避免群組的空白佔位把後來的獨立字幕蓋掉。
-  function lookupCaption(el) {
-    const key = captionLineKey(el);
-    if (!key) return undefined;
-    const root = el.closest('.caption-window') || el.parentElement;
-    const nodes = root ? [...root.querySelectorAll('.ytp-caption-segment')] : [el];
-    const visible = nodes.map(captionLineKey).filter(Boolean);
-    const displays = SK.YT.groupDisplays;
-    if (displays && displays.size > 0) {
-      const exact = displays.get(visible.join('\n'));
-      if (exact) {
-        const idx = exact.keys.indexOf(key);
-        if (idx >= 0) return exact.lines[idx];
-      }
-      for (const group of displays.values()) {
-        if (!group.keys || group.keys.length < 2) continue;
-        const idx = group.keys.indexOf(key);
-        if (idx < 0) continue;
-        if (group.keys.every(lineKey => visible.includes(lineKey))) return group.lines[idx];
-      }
-    }
-    if (SK.YT.captionMap.has(key)) return SK.YT.captionMap.get(key);
-    // 畫面上只有一行時，不用更早那個群組的合併譯文。
-    // 那一行要等自己的譯文回來；先寫上中文的話，之後的替換會被 CJK 判斷跳過。
-    return undefined;
+  function captionWindowsOf(node) {
+    const el = node?.nodeType === 1 ? node : node?.parentElement;
+    if (!el) return [];
+    if (el.classList?.contains('caption-window')) return [el];
+    const nested = typeof el.querySelectorAll === 'function'
+      ? [...el.querySelectorAll('.caption-window')]
+      : [];
+    if (nested.length) return nested;
+    const owned = el.closest?.('.caption-window');
+    if (owned) return [owned];
+    const container = el.classList?.contains('ytp-caption-window-container')
+      ? el
+      : el.closest?.('.ytp-caption-window-container');
+    if (container) return [container];
+    return el.querySelector?.('.ytp-caption-segment') ? [el] : [];
   }
 
-  function replaceSegmentEl(el) {
-    if (!SK.YT.active) return;
-    const original = el.textContent.trim();
-    if (!original) return;
-    // 已含中日韓字元 → 這是我們設置的譯文被 characterData mutation 觸發回呼，直接跳過
-    if (RE_CJK.test(original)) return;
-    const key = normText(original);
-    el.dataset.skOrig = key;
-
-    // 快取命中 → 瞬間替換
-    const cached = lookupCaption(el);
-    if (cached !== undefined) {
-      if (el.textContent !== cached) {
-        // v1.2.51: 第一次 cache hit = 使用者第一次「看到」翻譯字幕的時刻
-        const YT = SK.YT;
-        if (cached && !YT._firstCacheHitLogged) {
-          YT._firstCacheHitLogged = true;
-          SK.sendLog('info', 'youtube', '🎯 first translated subtitle visible', {
-            sessionOffsetMs: Date.now() - YT.sessionStartTime,  // 距 session 啟動幾 ms
-            videoNowMs: Math.round((YT.videoEl?.currentTime || 0) * 1000),
-            captionMapSize: YT.captionMap.size,
-            key: key.slice(0, 40),
-          });
-        }
-        // v1.2.58: 每次中文字幕出現都呼叫 hideCaptionStatus（冪等，無提示時直接 return）
-        // 修正：seek 後 _firstCacheHitLogged 已為 true，但 showCaptionStatus 可能已再次顯示，
-        // 只靠 !_firstCacheHitLogged gate 會導致新顯示的提示永遠不被移除。
-        if (cached) hideCaptionStatus();
-        el.dataset.skShown = cached;
-        el.textContent = cached;
-        // 同步展開字幕框（不用 rAF——新版 expandCaptionLine 純設 style，不需量測 layout；
-        // 若用 rAF，瀏覽器會先 paint 出「中文 + 舊 315px 容器」再展開，造成一幀閃爍）
-        if (cached) expandCaptionLine(el);
+  // 同一組字重複出現時，用「這一行是視窗裡的第幾行」而不是 indexOf。
+  // 時間用來在同字不同 cue 之間挑現在這一條。
+  function pickCue(keys, nowMs) {
+    const matches = [];
+    for (const cue of SK.YT.cues || []) {
+      if (cue.lines && sameCueKeys(cue.keys, keys)) matches.push(cue);
+    }
+    if (matches.length === 0) return null;
+    let best = matches[0];
+    let bestScore = Infinity;
+    for (const cue of matches) {
+      const delta = cue.startMs - nowMs;
+      const score = delta <= 0 ? -delta : delta + 1e9;
+      if (score < bestScore) {
+        best = cue;
+        bestScore = score;
       }
+    }
+    return best;
+  }
+
+  function paintCaptionSpan(el, key, translated) {
+    if (translated === undefined) {
+      if (el.dataset.skSource && el.dataset.skShown !== undefined && el.textContent === el.dataset.skShown) {
+        el.textContent = el.dataset.skSource;
+        delete el.dataset.skShown;
+      }
+      queueCaptionMiss(el, key);
       return;
     }
+    if (el.textContent === translated) return;
+    const YT = SK.YT;
+    if (translated && !YT._firstCacheHitLogged) {
+      YT._firstCacheHitLogged = true;
+      SK.sendLog('info', 'youtube', '🎯 first translated subtitle visible', {
+        sessionOffsetMs: Date.now() - YT.sessionStartTime,
+        videoNowMs: Math.round((YT.videoEl?.currentTime || 0) * 1000),
+        captionMapSize: YT.captionMap.size,
+        key: (key || '').slice(0, 40),
+      });
+    }
+    if (translated) hideCaptionStatus();
+    el.dataset.skShown = translated;
+    el.textContent = translated;
+    if (translated) expandCaptionLine(el);
+  }
 
-    // 快取未命中（尚未翻譯到的視窗）→ on-the-fly 備案
-    // v1.2.49: onTheFly 關閉時不送 API，等預翻完成自然命中快取即可
-    if (!SK.YT.config?.onTheFly) return;
-
-    // v1.2.40: 計入 debug 面板的 on-the-fly 累計（每個 key 只算一次，避免同一字幕重複計）
+  function queueCaptionMiss(el, key) {
+    if (!key || !SK.YT.config?.onTheFly) return;
+    const original = el.dataset.skSource || el.textContent.trim();
     if (!_debugMissedKeys.has(key)) SK.YT.onTheFlyTotal++;
     if (SK.YT.config?.debugToast && !_debugMissedKeys.has(key)) {
       _debugMissedKeys.add(key);
@@ -1042,8 +1062,33 @@
     const session = activeTranslationSession;
     if (!sessionIsCurrent(session)) return;
     if (!session.pendingQueue.has(key)) session.pendingQueue.set(key, []);
-    session.pendingQueue.get(key).push(el);
+    const queued = session.pendingQueue.get(key);
+    if (!queued.includes(el)) queued.push(el);
     scheduleOnTheFlyFlush(session);
+  }
+
+  function renderCaptionWindow(root) {
+    if (!root || !SK.YT.active) return;
+    const spans = [...root.querySelectorAll('.ytp-caption-segment')];
+    if (spans.length === 0) return;
+    const keys = spans.map(rememberCaptionSource);
+    const nowMs = (SK.YT.videoEl?.currentTime || 0) * 1000;
+    const cue = pickCue(keys, nowMs);
+    spans.forEach((el, index) => {
+      const key = keys[index];
+      let translated;
+      if (cue) translated = cue.lines[index];
+      else if (key && SK.YT.captionMap.has(key)) translated = SK.YT.captionMap.get(key);
+      paintCaptionSpan(el, key, translated);
+    });
+  }
+
+  function refreshVisibleCaptions() {
+    const roots = new Set();
+    document.querySelectorAll('.ytp-caption-segment').forEach(el => {
+      captionWindowsOf(el).forEach(root => roots.add(root));
+    });
+    roots.forEach(renderCaptionWindow);
   }
 
   function scheduleOnTheFlyFlush(session, delayMs) {
@@ -1089,12 +1134,8 @@
         const trans = subtitleTranslationText(res.result?.[i]);
         if (!trans) continue;
         YT.captionMap.set(key, trans);
-        for (const el of (queue.get(key) || [])) {
-          if (document.contains(el) && normText(el.textContent) === key) {
-            el.textContent = trans;
-          }
-        }
       }
+      if (sessionIsCurrent(session)) refreshVisibleCaptions();
     } catch (err) {
       SK.sendLog('warn', 'youtube', 'on-the-fly flush error', { error: err.message });
     } finally {
@@ -1110,26 +1151,22 @@
     const YT = SK.YT;
     if (YT.observer) { YT.observer.disconnect(); YT.observer = null; }
 
-    // 先替換現有字幕
-    document.querySelectorAll('.ytp-caption-segment').forEach(replaceSegmentEl);
+    // 先畫目前畫面上的整窗字幕
+    refreshVisibleCaptions();
 
     YT.observer = new MutationObserver((mutations) => {
-      for (const m of mutations) {
-        for (const node of m.addedNodes) {
-          if (node.nodeType !== Node.ELEMENT_NODE) continue;
-          if (node.classList.contains('ytp-caption-segment')) {
-            replaceSegmentEl(node);
-          } else {
-            node.querySelectorAll?.('.ytp-caption-segment').forEach(replaceSegmentEl);
-          }
+      const roots = new Set();
+      const add = (node) => {
+        captionWindowsOf(node).forEach(root => roots.add(root));
+      };
+      for (const mutation of mutations) {
+        if (mutation.type === 'childList') {
+          mutation.addedNodes.forEach(add);
+          if (mutation.removedNodes.length) add(mutation.target);
         }
-        if (m.type === 'characterData') {
-          const parent = m.target.parentElement;
-          if (parent?.classList?.contains('ytp-caption-segment')) {
-            replaceSegmentEl(parent);
-          }
-        }
+        if (mutation.type === 'characterData') add(mutation.target);
       }
+      roots.forEach(renderCaptionWindow);
     });
 
     const root =
@@ -1208,6 +1245,7 @@
     YT.rawSegments        = [];         // v1.3.5: 補齊（原僅在 yt-navigate-finish 重置）
     YT.captionMap         = new Map();
     YT.groupDisplays      = new Map();
+    YT.cues               = [];
     YT.pendingQueue       = new Map();
     hideCaptionStatus(); // v1.2.55
     _debugRemove();
@@ -1267,7 +1305,7 @@
       const windowSizeMs = (config.windowSizeS || 30) * 1000;
       const windowStartMs = Math.floor(currentMs / windowSizeMs) * windowSizeMs;
       await translateWindowFrom(windowStartMs);
-      // hideCaptionStatus 由第一條中文字幕出現時觸發（replaceSegmentEl 內呼叫）
+      // hideCaptionStatus 由第一條中文字幕出現時觸發（paintCaptionSpan 內呼叫）
     } else {
       // 尚未攔截到字幕：CC 可能還沒開，或播放器尚未發出 XHR
       // → shinkansen-yt-captions 事件的 handler 會在字幕到來時接手翻譯
@@ -1315,6 +1353,7 @@
     YT.rawSegments        = [];
     YT.captionMap         = new Map();
     YT.groupDisplays      = new Map();
+    YT.cues               = [];
     YT.pendingQueue       = new Map();      // v1.3.5: 確保清理 on-the-fly 佇列
     YT.translatedUpToMs   = 0;
     YT.translatedWindows  = new Set();      // v1.3.5: 明確重置（原在 translateYouTubeSubtitles 重置）
