@@ -187,14 +187,30 @@
         left:          '50%',
       });
       container.appendChild(_captionStatusEl);
-
-      // v1.3.5: 250ms 追蹤——每秒 4 次足夠追蹤字幕位置，節省 60% 定時器開銷（原 100ms）
-      if (_captionStatusTimer) clearInterval(_captionStatusTimer);
-      _captionStatusTimer = setInterval(_updateCaptionStatusPosition, 250);
-      _updateCaptionStatusPosition(); // 立刻更新一次
     }
 
     _captionStatusEl.textContent = text;
+    // v1.3.5: 250ms 追蹤——每秒 4 次足夠追蹤字幕位置，節省 60% 定時器開銷（原 100ms）
+    // 失敗路徑會清掉計時器但留下元素；下次再顯示進度時要把計時器重新掛上。
+    if (!_captionStatusTimer) {
+      _captionStatusTimer = setInterval(_updateCaptionStatusPosition, 250);
+      _updateCaptionStatusPosition();
+    }
+  }
+
+  function showCaptionFailure(message) {
+    showCaptionStatus(message ? `翻譯失敗：${message}` : '翻譯失敗');
+    if (_captionStatusTimer) {
+      clearInterval(_captionStatusTimer);
+      _captionStatusTimer = null;
+    }
+  }
+
+  function windowIsOnScreen(windowStartMs, windowEndMs) {
+    const video = SK.YT.videoEl || document.querySelector('video');
+    if (!video) return true;
+    const now = video.currentTime * 1000;
+    return now >= windowStartMs && now < windowEndMs;
   }
 
   function hideCaptionStatus() {
@@ -412,6 +428,33 @@
     return units;
   }
 
+  // 已送出、尚未落地的字幕。重試時跳過，避免同一句再打一次 provider。
+  const inFlightCaptionKeys = new Map();
+
+  function captionKeyInFlight(key) {
+    return (inFlightCaptionKeys.get(key) || 0) > 0;
+  }
+
+  function changeInFlight(units, delta) {
+    for (const unit of units) {
+      for (const key of unit.keys) {
+        const next = (inFlightCaptionKeys.get(key) || 0) + delta;
+        if (next > 0) inFlightCaptionKeys.set(key, next);
+        else inFlightCaptionKeys.delete(key);
+      }
+    }
+  }
+
+  function unitComplete(unit) {
+    return unit.keys.every(key => SK.YT.captionMap.has(key));
+  }
+
+  // 已完成或仍在飛的單位不重送。部分寫入 captionMap 的單位要重送，把整組補齊。
+  function unitReadyToSend(unit) {
+    if (unit.keys.some(captionKeyInFlight)) return false;
+    return !unitComplete(unit);
+  }
+
   // ─── 時間視窗翻譯 ──────────────────────────────────────────
 
   async function translateWindowFrom(windowStartMs) {
@@ -430,6 +473,7 @@
 
     // v1.3.5: try-finally 確保 translatingWindows.delete 無論如何都會執行
     // （涵蓋：正常完成、!YT.active 提前 return、翻譯失敗 return）
+    // 失敗的平行批次要等全部落地才離開 try，避免 finally 在其他批次還在飛時放鎖。
     try {
 
     // v1.2.48: 若此視窗已確實翻過（Set 精確記錄），直接推進不送 API。
@@ -469,7 +513,9 @@
       // adapt look 自然收斂到更小值，buffer overrun 次數減少。
       const BATCH = 8;
       const preserve = true; // v1.2.38 起固定開啟，已移除設定頁 toggle
-      const units = buildTranslationUnits(windowSegs, preserve);
+      const allUnits = buildTranslationUnits(windowSegs, preserve);
+      const units = allUnits.filter(unitReadyToSend);
+      if (units.length > 0) {
       try {
         // 1. 切好每批的 units（批次索引 = 時間順序，batch 0 最早出現）
         // v1.2.50: 自適應首批大小（adaptive first batch size）
@@ -522,8 +568,9 @@
           ? 'TRANSLATE_SUBTITLE_BATCH_GOOGLE'
           : 'TRANSLATE_SUBTITLE_BATCH';
 
-        const _runBatch = (batchUnits, b) =>
-          browser.runtime.sendMessage({
+        const _runBatch = (batchUnits, b) => {
+          changeInFlight(batchUnits, 1);
+          return browser.runtime.sendMessage({
             type: _subtitleMsgType,
             payload: { texts: batchUnits.map(u => u.text), glossary: null },
           }).then(res => {
@@ -554,25 +601,37 @@
               domSegmentCount: domSegs.length,
               captionMapSize: YT.captionMap.size,
             });
-          });
+          }).finally(() => changeInFlight(batchUnits, -1));
+        };
 
         // v1.2.56: batch 0 先 await（暖熱 cache），再並行送 batch 1+
+        // 平行的那幾批用 allSettled：其中一批失敗時，其他批還在飛也不能放掉視窗鎖。
         if (batches.length > 0) {
           await _runBatch(batches[0], 0);
           YT.lastApiMs = _batchApiMs[0]; // batch 0 是第一個完成的，記錄其耗時
           if (!YT.active) return;  // v1.3.5: try-finally 會清理
           if (batches.length > 1) {
-            await Promise.all(batches.slice(1).map((bu, i) => _runBatch(bu, i + 1)));
+            const settled = await Promise.allSettled(
+              batches.slice(1).map((bu, i) => _runBatch(bu, i + 1))
+            );
+            const rejected = settled.find(item => item.status === 'rejected');
+            if (rejected) throw rejected.reason;
           }
         }
 
         // v1.3.5: 所有批次完成，將局部計時陣列同步至共用狀態供 debug 面板讀取
         YT.batchApiMs = _batchApiMs;
       } catch (err) {
-        SK.sendLog('error', 'youtube', 'window translation failed', { error: err.message });
+        const message = err?.message || String(err);
+        SK.sendLog('error', 'youtube', 'window translation failed', { error: message });
         // 失敗視窗不記 coverage、不加 translatedWindows，之後 seek 回來才會重試。
+        // 正在看的視窗停掉「翻譯中…」與其 250ms 定位計時器，並把錯誤留在畫面上。
+        if (windowIsOnScreen(windowStartMs, windowEndMs)) showCaptionFailure(message);
         return;
       }
+      }
+      // 還有字幕沒寫進 captionMap（這次失敗，或仍在別的請求裡）就不記這個視窗。
+      if (allUnits.some(unit => !unitComplete(unit))) return;
     }
 
     // v1.2.46/v1.2.48: 記錄此視窗已翻完
