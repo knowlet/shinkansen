@@ -129,6 +129,8 @@
 
   let _captionStatusEl    = null;
   let _captionStatusTimer = null;
+  // 失敗提示綁在它的時間視窗上。播放或 seek 離開該視窗就清掉，避免殘留到後續字幕。
+  let _captionFailure     = null;
 
   function _updateCaptionStatusPosition() {
     if (!_captionStatusEl) return;
@@ -156,6 +158,7 @@
   }
 
   function showCaptionStatus(text) {
+    _captionFailure = null;
     // 注入目標：.ytp-caption-window-container > 我們的 div
     // 退而求其次用 #movie_player，仍在播放器範圍內
     const container =
@@ -187,17 +190,41 @@
         left:          '50%',
       });
       container.appendChild(_captionStatusEl);
-
-      // v1.3.5: 250ms 追蹤——每秒 4 次足夠追蹤字幕位置，節省 60% 定時器開銷（原 100ms）
-      if (_captionStatusTimer) clearInterval(_captionStatusTimer);
-      _captionStatusTimer = setInterval(_updateCaptionStatusPosition, 250);
-      _updateCaptionStatusPosition(); // 立刻更新一次
     }
 
     _captionStatusEl.textContent = text;
+    // v1.3.5: 250ms 追蹤——每秒 4 次足夠追蹤字幕位置，節省 60% 定時器開銷（原 100ms）
+    // 失敗路徑會清掉計時器但留下元素；下次再顯示進度時要把計時器重新掛上。
+    if (!_captionStatusTimer) {
+      _captionStatusTimer = setInterval(_updateCaptionStatusPosition, 250);
+      _updateCaptionStatusPosition();
+    }
+  }
+
+  function showCaptionFailure(message, windowStartMs, windowEndMs) {
+    showCaptionStatus(message ? `翻譯失敗：${message}` : '翻譯失敗');
+    _captionFailure = { windowStartMs, windowEndMs };
+    if (_captionStatusTimer) {
+      clearInterval(_captionStatusTimer);
+      _captionStatusTimer = null;
+    }
+  }
+
+  function clearCaptionFailureIfOutside(nowMs) {
+    if (!_captionFailure) return;
+    if (nowMs >= _captionFailure.windowStartMs && nowMs < _captionFailure.windowEndMs) return;
+    hideCaptionStatus();
+  }
+
+  function windowIsOnScreen(windowStartMs, windowEndMs) {
+    const video = SK.YT.videoEl || document.querySelector('video');
+    if (!video) return true;
+    const now = video.currentTime * 1000;
+    return now >= windowStartMs && now < windowEndMs;
   }
 
   function hideCaptionStatus() {
+    _captionFailure = null;
     if (_captionStatusTimer) {
       clearInterval(_captionStatusTimer);
       _captionStatusTimer = null;
@@ -232,6 +259,7 @@
     staleSkipCount:          0,    // v1.2.45: API 完成時 video 已超過 window end 的次數（追趕跳位）
     captionMapCoverageUpToMs: 0,   // v1.2.46: 實際翻過最遠的位置（僅供 debug 顯示）
     translatedWindows:    new Set(), // v1.2.48: 精確記錄已翻視窗的 windowStartMs 集合
+    groupDisplays:        new Map(), // 多行單位 id → { keys, lines }。第二行以後的空白只放這裡，不進 captionMap
     onTheFlyTotal:            0,   // 本 session 累計落入 on-the-fly 的字幕條數
     firstBatchSize:           8,   // v1.2.50: 最近一次視窗實際使用的首批大小（debug 用）
     lastLeadMs:               0,   // v1.2.50: 最近一次視窗起點距影片位置的 ms（負數=緊急）
@@ -253,10 +281,21 @@
     return new URL(location.href).searchParams.get('v') || null;
   }
 
+  function finiteWindowSizeS(value) {
+    const size = Number(value);
+    return Number.isFinite(size) && size > 0 ? size : DEFAULT_YT_CONFIG.windowSizeS;
+  }
+
   async function getYtConfig() {
     if (SK.YT.config) return SK.YT.config;
     const saved = await browser.storage.sync.get('ytSubtitle');
-    SK.YT.config = { ...DEFAULT_YT_CONFIG, ...(saved.ytSubtitle || {}) };
+    if (SK.YT.config) return SK.YT.config;
+    const stored = saved.ytSubtitle || {};
+    SK.YT.config = {
+      ...DEFAULT_YT_CONFIG,
+      ...stored,
+      windowSizeS: finiteWindowSizeS(stored.windowSizeS),
+    };
     return SK.YT.config;
   }
 
@@ -274,7 +313,6 @@
   function parseJson3(text) {
     const json = JSON.parse(text);
     const segments = [];
-    const seen = new Set();
     let groupCounter = 0;
     for (const ev of (json.events || [])) {
       if (!ev.segs) continue;
@@ -282,11 +320,11 @@
       // YouTube 以 \n 分隔同一 event 內的多行歌詞；DOM 每行獨立渲染為一個 .ytp-caption-segment
       // 拆行後分別建立條目，確保 normText 與 DOM 字幕對齊，避免落入 on-the-fly
       // preserveLineBreaks 開啟時，同一 event 的多行共用 groupId，供整組送翻
+      // 同一行字後面還會單獨再出現。這裡留住每一次 cue，等組成翻譯單位後再去掉
+      // 完全相同的單位，避免「Wait / Go」把 31 秒的獨立「Go」一起丟掉。
       const lines = full.split('\n').map(l => l.trim()).filter(Boolean);
       const groupId = lines.length > 1 ? groupCounter++ : null;
       for (const line of lines) {
-        if (seen.has(line)) continue;
-        seen.add(line);
         segments.push({ text: line, normText: normText(line), startMs: ev.tStartMs || 0, groupId });
       }
     }
@@ -409,218 +447,450 @@
         i++;
       }
     }
-    return units;
+    return dedupeTranslationUnits(units);
+  }
+
+  // 同一個視窗裡完全相同的單位只送一次。分組後才比對，單獨一行不會被
+  // 前面那個多行群組吃掉。
+  function dedupeTranslationUnits(units) {
+    const seen = new Set();
+    const unique = [];
+    for (const unit of units) {
+      const id = unit.keys.join('\n');
+      if (seen.has(id)) continue;
+      seen.add(id);
+      unique.push(unit);
+    }
+    return unique;
+  }
+
+  // 每次開始或停止翻譯都換一個 session。進行中的請求只持有自己那份
+  // attempt 與視窗鎖；停止、換片或新的一輪開始後，舊回呼不能改字幕、不能畫錯誤，
+  // 也不能把新一輪的視窗鎖放掉。
+  let translationSessionSeq = 0;
+  let activeTranslationSession = null;
+
+  function retireTranslationSession() {
+    const session = activeTranslationSession;
+    if (!session) return;
+    session.retired = true;
+    activeTranslationSession = null;
+  }
+
+  function installTranslationSession() {
+    retireTranslationSession();
+    translationSessionSeq += 1;
+    const session = {
+      id: translationSessionSeq,
+      retired: false,
+      // unitId -> { engine, model, promise, resolve, outcome }
+      // outcome 在這次請求落地前是 null。等這筆的視窗拿的是這個 promise，
+      // 不是請求結束後再去翻一張已經清掉的表。
+      attempts: new Map(),
+      translatingWindows: new Set(),
+      completedUnits: new Set(),
+    };
+    activeTranslationSession = session;
+    SK.YT.translatingWindows = session.translatingWindows;
+    SK.YT.groupDisplays = new Map();
+    return session;
+  }
+
+  function sessionIsCurrent(session) {
+    return !!session && session === activeTranslationSession && !session.retired;
+  }
+
+  // 完整翻譯單位的身份。多行群組用全部 key，單獨一行不會跟「同一行是群組第二行」撞在一起。
+  function unitId(unit) {
+    return unit.keys.join('\n');
+  }
+
+  function engineOf(config) {
+    return config?.engine === 'google' ? 'google' : 'gemini';
+  }
+
+  function subtitleMessageType(engine) {
+    return engine === 'google'
+      ? 'TRANSLATE_SUBTITLE_BATCH_GOOGLE'
+      : 'TRANSLATE_SUBTITLE_BATCH';
+  }
+
+  // 一次送翻是一筆 attempt。別的視窗等的是這筆 promise 和它的 outcome，
+  // 請求結束後不會變成「沒送過」再被排進下一波。重試會另開一筆，錯誤跟那筆走。
+  function openAttempt(session, unit, engine) {
+    const id = unitId(unit);
+    const existing = session.attempts.get(id);
+    if (existing && !existing.outcome) return existing;
+    let resolve;
+    const promise = new Promise(resolveSettled => { resolve = resolveSettled; });
+    const attempt = { id, engine, model: null, promise, resolve, outcome: null };
+    session.attempts.set(id, attempt);
+    return attempt;
+  }
+
+  function settleAttempt(attempt, outcome) {
+    if (!attempt || attempt.outcome) return;
+    attempt.outcome = outcome;
+    attempt.resolve(outcome);
+  }
+
+  function unitComplete(session, unit) {
+    return session.completedUnits.has(unitId(unit));
+  }
+
+  function pendingAttempt(session, unit) {
+    const attempt = session.attempts.get(unitId(unit));
+    return attempt && !attempt.outcome ? attempt : null;
+  }
+
+  function overlapsDistinctPending(session, unit) {
+    const id = unitId(unit);
+    for (const [otherId, attempt] of session.attempts) {
+      if (!attempt || attempt.outcome || otherId === id) continue;
+      const otherKeys = otherId.split('\n');
+      if (unit.keys.some(key => otherKeys.includes(key))) return true;
+    }
+    return false;
+  }
+
+  function overlapPromises(session, units) {
+    const promises = [];
+    const seen = new Set();
+    for (const unit of units) {
+      const id = unitId(unit);
+      for (const [otherId, attempt] of session.attempts) {
+        if (!attempt || attempt.outcome || otherId === id || seen.has(otherId)) continue;
+        const otherKeys = otherId.split('\n');
+        if (unit.keys.some(key => otherKeys.includes(key))) {
+          seen.add(otherId);
+          promises.push(attempt.promise);
+        }
+      }
+    }
+    return promises;
+  }
+
+  function partitionWave(session, units) {
+    const ready = [];
+    const deferred = [];
+    const waiting = [];
+    const claimed = new Set();
+    for (const unit of units) {
+      if (unitComplete(session, unit)) continue;
+      const attempt = pendingAttempt(session, unit);
+      if (attempt) {
+        waiting.push({ unit, attempt });
+        continue;
+      }
+      const overlapsWave = unit.keys.some(key => claimed.has(key));
+      if (overlapsWave || overlapsDistinctPending(session, unit)) deferred.push(unit);
+      else {
+        ready.push(unit);
+        for (const key of unit.keys) claimed.add(key);
+      }
+    }
+    return { ready, deferred, waiting };
+  }
+
+  function attemptFailure(attempts) {
+    for (const attempt of attempts) {
+      if (attempt?.outcome && attempt.outcome.ok === false) {
+        return attempt.outcome.error || '翻譯失敗';
+      }
+    }
+    return null;
+  }
+
+  function storeUnitTranslation(session, unit, rawTrans, attempt) {
+    if (!sessionIsCurrent(session)) return;
+    // 這筆不是目前的字幕引擎時，不寫進字幕模型，也不當成這個單位已經翻完。
+    if (attempt && attempt.engine !== engineOf(SK.YT.config)) return;
+    const YT = SK.YT;
+    if (unit.keys.length <= 1) {
+      YT.captionMap.set(unit.keys[0], rawTrans);
+    } else {
+      // 多行合併顯示放在 groupDisplays，依行的位置對應。第二行以後的空白不能寫進 captionMap。
+      const merged = rawTrans.replace(/\\n/g, ' ').replace(/\n/g, ' ').trim();
+      const lines = unit.keys.map((_, index) => (index === 0 ? merged : ''));
+      YT.groupDisplays.set(unitId(unit), { keys: unit.keys.slice(), lines });
+    }
+    session.completedUnits.add(unitId(unit));
+  }
+
+  function sendSubtitleBatch(session, units, config, usageContext) {
+    const engine = engineOf(config);
+    const still = [];
+    const attempts = [];
+    for (const unit of units) {
+      if (unitComplete(session, unit) || pendingAttempt(session, unit)) continue;
+      still.push(unit);
+      attempts.push(openAttempt(session, unit, engine));
+    }
+    if (!still.length) return Promise.resolve(null);
+    const context = usageContext || captureUsageContext(config);
+    return Promise.resolve()
+      .then(() => browser.runtime.sendMessage({
+        type: subtitleMessageType(engine),
+        payload: { texts: still.map(unit => unit.text), glossary: null },
+      }))
+      .then(res => {
+        if (!res?.ok) throw new Error(res?.error || '翻譯失敗');
+        const model = res.model || res.usage?.model || null;
+        for (const attempt of attempts) attempt.model = model;
+        _logWindowUsage(still.length, res.usage, {
+          ...context,
+          model: model || context.model,
+        });
+        if (sessionIsCurrent(session)) {
+          for (let i = 0; i < still.length; i++) {
+            storeUnitTranslation(session, still[i], res.result[i] || still[i].text, attempts[i]);
+          }
+        }
+        for (const attempt of attempts) settleAttempt(attempt, { ok: true });
+        if (sessionIsCurrent(session)) {
+          try { repaintCaptions(); }
+          catch (paintErr) {
+            SK.sendLog('warn', 'youtube', 'repaint failed', { error: paintErr?.message || String(paintErr) });
+          }
+        }
+        return res;
+      })
+      .catch(err => {
+        const message = err?.message || String(err);
+        for (const attempt of attempts) settleAttempt(attempt, { ok: false, error: message });
+        throw err;
+      });
   }
 
   // ─── 時間視窗翻譯 ──────────────────────────────────────────
 
-  async function translateWindowFrom(windowStartMs) {
+  // 一批 8 條：字幕很短，30 秒視窗才拆得出 2–3 批。batch 0 先送完再並行送後面的批，
+  // 讓第一批先暖熱 provider cache。平行的那幾批用 allSettled，不能在其中一批失敗時
+  // 先把視窗鎖放掉。
+  const SUBTITLE_BATCH = 8;
+
+  async function dispatchWave(session, units, windowStartMs, config) {
     const YT = SK.YT;
-    if (YT.translatingWindows.has(windowStartMs)) return;  // v1.2.54: per-window 防重入
-    if (!YT.active) return;
-
-    // 取得設定
-    const config = await getYtConfig();
-    const windowSizeMs = (config.windowSizeS || 30) * 1000;
-    const windowEndMs  = windowStartMs + windowSizeMs;
-
-    // 標記「已排程翻譯到此位置」，防止 timeupdate 重複觸發
-    YT.translatedUpToMs = windowEndMs;
-    YT.translatingWindows.add(windowStartMs);  // v1.2.54: 加入 Set，允許其他視窗並行
-
-    // v1.3.5: try-finally 確保 translatingWindows.delete 無論如何都會執行
-    // （涵蓋：正常完成、!YT.active 提前 return、catch 繼續後到達 finally）
-    try {
-
-    // v1.2.48: 若此視窗已確實翻過（Set 精確記錄），直接推進不送 API。
-    // 舊版用 captionMapCoverageUpToMs（高水位線）判斷，但高水位線不保證連續覆蓋：
-    // 若使用者從中間開始看，前段從未翻過，向後拖時高水位線誤判「已翻」導致字幕空白。
-    if (YT.translatedWindows.has(windowStartMs)) return;  // try-finally 會清理
-
-    // 找出本視窗內的字幕（[windowStartMs, windowEndMs)）
-    const windowSegs = YT.rawSegments.filter(
-      s => s.startMs >= windowStartMs && s.startMs < windowEndMs
-    );
-
-    SK.sendLog('info', 'youtube', 'translateWindow start', {
-      windowStartMs, windowEndMs, segCount: windowSegs.length,
-      sessionOffsetMs: Date.now() - YT.sessionStartTime,  // v1.2.51: 距 session 啟動的 ms
+    const skipped = [];
+    const videoNowMs = YT.videoEl ? YT.videoEl.currentTime * 1000 : 0;
+    const leadMs = windowStartMs - videoNowMs;
+    const firstBatchSize = leadMs <= 0    ? 1
+                         : leadMs < 5000  ? 2
+                         : leadMs < 10000 ? 4
+                         : SUBTITLE_BATCH;
+    YT.firstBatchSize = firstBatchSize;
+    YT.lastLeadMs     = leadMs;
+    SK.sendLog('info', 'youtube', 'adaptive batch0', {
+      leadMs: Math.round(leadMs), firstBatchSize, totalUnits: units.length,
     });
-    if (config.debugToast && windowSegs.length > 0) {
-      SK.sendLog('info', 'youtube-debug', 'translateWindow texts', {
-        window: `${Math.round(windowStartMs/1000)}–${Math.round(windowEndMs/1000)}s`,
-        texts: windowSegs.map(s => ({ ms: s.startMs, norm: s.normText })),
-      });
-    }
-    _debugUpdate(`翻譯視窗 ${Math.round(windowStartMs/1000)}–${Math.round(windowEndMs/1000)}s（${windowSegs.length} 條）`);
 
-    if (windowSegs.length > 0) {
-      // v1.2.42: 串流注入（streaming injection）——各批次一完成就立刻寫入 captionMap，
-      // 不等其他批次。原本 Promise.all 後統一注入：所有批次都需等最慢那批（T_max）。
-      // 改用 .then() 串流：第一批 T₁ 秒可用，第二批 T₂ 秒可用（T₁ ≤ T₂ ≤ T₃），
-      // 早出現的字幕（batch 0）最快備妥，後續 timeupdate 觸發替換時命中率更高。
-      // lastApiMs 改記最快完成批次的耗時（buffer 最關鍵的是第一批何時好）。
-      // v1.2.47: 字幕批次大小從 20 降為 8。
-      // 頁面翻譯的 CHUNK_SIZE=20 是針對「段落」設計，每段落數百字，密度高。
-      // 字幕段落極短（平均 3-5 字），密度低（~0.6 條/秒）：
-      //   20 條/批 × 0.6 條/秒 ≈ 33 秒的字幕 → 30 秒視窗只有 1 批，並行無效。
-      //   8 條/批 × 0.6 條/秒 ≈ 13 秒的字幕 → 30 秒視窗有 2–3 批，串流注入生效。
-      // 另一效果：每批 input tokens 減半，API 處理時間從 ~17s 降至 ~7s，
-      // adapt look 自然收斂到更小值，buffer overrun 次數減少。
-      const BATCH = 8;
-      const preserve = true; // v1.2.38 起固定開啟，已移除設定頁 toggle
-      const units = buildTranslationUnits(windowSegs, preserve);
-      try {
-        // 1. 切好每批的 units（批次索引 = 時間順序，batch 0 最早出現）
-        // v1.2.50: 自適應首批大小（adaptive first batch size）
-        // 以「視窗起點距影片當前位置的 lead time」決定 batch 0 的條數：
-        //   lead ≤ 0（影片已超過視窗起點，緊急）→ 1 條：最小 payload，最快回傳
-        //   lead < 5s → 2 條；lead < 10s → 4 條；lead ≥ 10s → 8 條（正常）
-        // 首批條數愈少，input/output tokens 愈少，API 回傳愈快，
-        // 第一條字幕出現的延遲從 ~10s（batch=8）有望降至 ~5s（batch=1）。
-        // 其餘批次仍用 BATCH=8 並行送出，不影響後續字幕速度。
-        const videoNowMs = YT.videoEl ? YT.videoEl.currentTime * 1000 : 0;
-        const leadMs = windowStartMs - videoNowMs;
-        const firstBatchSize = leadMs <= 0    ? 1
-                             : leadMs < 5000  ? 2
-                             : leadMs < 10000 ? 4
-                             : BATCH;
-        YT.firstBatchSize = firstBatchSize;
-        YT.lastLeadMs     = leadMs;
-        SK.sendLog('info', 'youtube', 'adaptive batch0', {
-          leadMs: Math.round(leadMs), firstBatchSize, totalUnits: units.length,
-        });
-        const batches = [];
-        if (units.length > 0) {
-          batches.push(units.slice(0, Math.min(firstBatchSize, units.length)));
-          for (let i = firstBatchSize; i < units.length; i += BATCH) {
-            batches.push(units.slice(i, i + BATCH));
-          }
-        }
-
-        // 2. 使用者還原時中止
-        if (!YT.active) return;  // v1.3.5: try-finally 會清理
-
-        // 3. 串流注入：各批次一完成立刻注入 captionMap。
-        // v1.2.56: batch 0 先 await，再並行送其餘批次。
-        // 根本原因：並行送出時所有批次同時命中 Gemini implicit cache 冷路徑，
-        // 小批次（1-3 units）剛好 1.5s 跑完，大批次（8 units）冷路徑需 13s；
-        // 讓 batch 0（adaptive size，1-4 units）先完成暖熱 cache，
-        // 再並行送 batch 1+，使大批次走暖路徑（~2s）。
-        // 效果：第一視窗首條字幕從 ~13s 降至 ~3.5s；後續視窗 cache 已熱，
-        // batch 0（2s）+ batch 1+（2s 並行）= 4s，比純並行（2s）多 2s 但仍在
-        // adaptive lookahead 預警範圍內，使用者感知不受影響。
-        const _t0 = Date.now();
-        // v1.2.43: 每個視窗重置 batchApiMs，預先填好 placeholder 確保順序對齊
-        // v1.3.5: 使用局部 _batchApiMs 收集計時，視窗完成後才同步至 YT.batchApiMs，
-        // 避免多視窗並行翻譯時互相覆蓋共用陣列。進行中各批次顯示 '…'，完成後顯示實際 ms。
-        const _batchApiMs = new Array(batches.length).fill(0);
-
-        // 批次處理器（每批完成後立刻注入 captionMap 並替換 DOM 字幕）
-        // v1.4.0: 依 config.engine 路由到對應的翻譯 handler
-        const _subtitleMsgType = (config.engine === 'google')
-          ? 'TRANSLATE_SUBTITLE_BATCH_GOOGLE'
-          : 'TRANSLATE_SUBTITLE_BATCH';
-
-        const _runBatch = (batchUnits, b) =>
-          browser.runtime.sendMessage({
-            type: _subtitleMsgType,
-            payload: { texts: batchUnits.map(u => u.text), glossary: null },
-          }).then(res => {
-            const elapsed = Date.now() - _t0;
-            _batchApiMs[b] = elapsed;
-            if (!res?.ok) throw new Error(res?.error || '翻譯失敗');
-            _logWindowUsage(batchUnits.length, res.usage);
-            for (let j = 0; j < batchUnits.length; j++) {
-              const unit     = batchUnits[j];
-              const rawTrans = res.result[j] || unit.text;
-              if (unit.keys.length === 1) {
-                YT.captionMap.set(unit.keys[0], rawTrans);
-              } else {
-                // 多行群組：合併為單行顯示
-                const merged = rawTrans.replace(/\\n/g, ' ').replace(/\n/g, ' ').trim();
-                YT.captionMap.set(unit.keys[0], merged);
-                for (let k = 1; k < unit.keys.length; k++) YT.captionMap.set(unit.keys[k], '');
-              }
-            }
-            // 每批注入後立刻替換頁面上已顯示的字幕
-            const domSegs = document.querySelectorAll('.ytp-caption-segment');
-            domSegs.forEach(replaceSegmentEl);
-            SK.sendLog('info', 'youtube', `batch done`, {
-              batchIdx: b,
-              batchSize: batchUnits.length,
-              elapsedMs: elapsed,
-              sessionOffsetMs: Date.now() - YT.sessionStartTime,
-              domSegmentCount: domSegs.length,
-              captionMapSize: YT.captionMap.size,
-            });
-          });
-
-        // v1.2.56: batch 0 先 await（暖熱 cache），再並行送 batch 1+
-        if (batches.length > 0) {
-          await _runBatch(batches[0], 0);
-          YT.lastApiMs = _batchApiMs[0]; // batch 0 是第一個完成的，記錄其耗時
-          if (!YT.active) return;  // v1.3.5: try-finally 會清理
-          if (batches.length > 1) {
-            await Promise.all(batches.slice(1).map((bu, i) => _runBatch(bu, i + 1)));
-          }
-        }
-
-        // v1.3.5: 所有批次完成，將局部計時陣列同步至共用狀態供 debug 面板讀取
-        YT.batchApiMs = _batchApiMs;
-      } catch (err) {
-        SK.sendLog('error', 'youtube', 'window translation failed', { error: err.message });
+    const batches = [];
+    if (units.length > 0) {
+      batches.push(units.slice(0, Math.min(firstBatchSize, units.length)));
+      for (let i = firstBatchSize; i < units.length; i += SUBTITLE_BATCH) {
+        batches.push(units.slice(i, i + SUBTITLE_BATCH));
       }
     }
+    if (!sessionIsCurrent(session) || !YT.active || batches.length === 0) {
+      return { skipped, aborted: !sessionIsCurrent(session) || !YT.active };
+    }
 
-    // v1.2.46/v1.2.48: 記錄此視窗已翻完
-    YT.captionMapCoverageUpToMs = Math.max(YT.captionMapCoverageUpToMs, windowEndMs);
-    YT.translatedWindows.add(windowStartMs); // Set 精確記錄，供 seek-back 跳過判斷用
+    const _t0 = Date.now();
+    const _batchApiMs = new Array(batches.length).fill(0);
+    const usageContext = captureUsageContext(config);
+    // 這一波開始時已經在的 attempt。波進行中才出現的那筆，不論後來失敗了沒有，
+    // 後面的批次都沿用它，不再把它跟自己的單位併成新的一次送翻。
+    const attemptAtWaveStart = new Map(session.attempts);
 
-    // v1.2.45: 過期視窗追趕機制——API 完成時若 video 已超過 translatedUpToMs（window end），
-    // 代表這個視窗的字幕早就過了，直接把翻譯起點跳到 video 現在所在的視窗邊界，
-    // 讓 translating = false 後 timeupdate 立刻觸發翻譯「現在」的內容，而不是繼續翻過期的視窗。
-    // 不過期時此區塊完全不執行，對正常流程零影響。
-    const catchUpVideoMs = YT.videoEl ? Math.floor(YT.videoEl.currentTime * 1000) : 0;
-    if (catchUpVideoMs > YT.translatedUpToMs) {
-      const catchUpNewStart = Math.floor(catchUpVideoMs / windowSizeMs) * windowSizeMs;
-      YT.staleSkipCount++;
-      SK.sendLog('warn', 'youtube', '⚠️ 視窗過期，跳位追趕', {
-        videoNowMs: catchUpVideoMs,
-        windowEnd:  YT.translatedUpToMs,
-        jumpTo:     catchUpNewStart,
-        staleSkipCount: YT.staleSkipCount,
+    const _runBatch = (batchUnits, b) => {
+      if (!sessionIsCurrent(session) || !YT.active) return Promise.resolve();
+      const still = [];
+      for (const unit of batchUnits) {
+        if (unitComplete(session, unit)) continue;
+        const existing = session.attempts.get(unitId(unit));
+        const atStart = attemptAtWaveStart.get(unitId(unit));
+        if (existing && (existing !== atStart || !existing.outcome)) {
+          skipped.push({ unit, attempt: existing });
+          continue;
+        }
+        if (overlapsDistinctPending(session, unit)) {
+          skipped.push({ unit, attempt: null });
+          continue;
+        }
+        still.push(unit);
+      }
+      if (!still.length) return Promise.resolve();
+      return sendSubtitleBatch(session, still, config, usageContext)
+        .then(() => {
+          const elapsed = Date.now() - _t0;
+          _batchApiMs[b] = elapsed;
+          SK.sendLog('info', 'youtube', 'batch done', {
+            batchIdx: b,
+            batchSize: still.length,
+            elapsedMs: elapsed,
+            sessionOffsetMs: Date.now() - YT.sessionStartTime,
+            captionMapSize: YT.captionMap.size,
+          });
+        });
+    };
+
+    await _runBatch(batches[0], 0);
+    if (!sessionIsCurrent(session) || !YT.active) return { skipped, aborted: true };
+    YT.lastApiMs = _batchApiMs[0];
+    if (batches.length > 1) {
+      const settled = await Promise.allSettled(
+        batches.slice(1).map((bu, i) => _runBatch(bu, i + 1))
+      );
+      if (!sessionIsCurrent(session) || !YT.active) return { skipped, aborted: true };
+      const rejected = settled.find(item => item.status === 'rejected');
+      if (rejected) throw rejected.reason;
+    }
+    YT.batchApiMs = _batchApiMs;
+    return { skipped, aborted: false };
+  }
+
+  async function dispatchUnits(session, units, windowStartMs, config) {
+    let pending = units.slice();
+    while (pending.length && sessionIsCurrent(session) && SK.YT.active) {
+      const { ready, deferred, waiting } = partitionWave(session, pending);
+      if (ready.length) {
+        // 分割當下就抓住已在飛的那筆。這波自己的單位送完後，先採用那筆的結果，
+        // 不能等它結束後再把同一個單位排進下一波。
+        const held = waiting.map(item => item.attempt);
+        const wave = await dispatchWave(session, ready, windowStartMs, config);
+        if (wave.aborted || !sessionIsCurrent(session) || !SK.YT.active) return;
+        const skippedAttempts = wave.skipped.map(item => item.attempt).filter(Boolean);
+        await Promise.all(skippedAttempts.filter(attempt => !attempt.outcome).map(attempt => attempt.promise));
+        if (!sessionIsCurrent(session) || !SK.YT.active) return;
+        const failure = attemptFailure(held.concat(skippedAttempts));
+        if (failure) throw new Error(failure);
+        pending = deferred.concat(
+          waiting.map(item => item.unit).filter(unit => !unitComplete(session, unit)),
+          wave.skipped.map(item => item.unit).filter(unit => !unitComplete(session, unit)),
+        );
+        continue;
+      }
+      const waitingUnits = waiting.map(item => item.unit);
+      const blocked = deferred.concat(waitingUnits);
+      if (!blocked.length) return;
+      const waits = [
+        ...overlapPromises(session, deferred),
+        ...waiting.map(item => item.attempt.promise),
+      ];
+      if (!waits.length) {
+        const failure = attemptFailure(waiting.map(item => item.attempt));
+        if (failure) throw new Error(failure);
+        const retry = deferred.filter(unit => (
+          !unitComplete(session, unit) && !overlapsDistinctPending(session, unit)
+        ));
+        if (retry.length) {
+          pending = retry;
+          continue;
+        }
+        return;
+      }
+      await Promise.all(waits);
+      if (!sessionIsCurrent(session) || !SK.YT.active) return;
+      const failure = attemptFailure(waiting.map(item => item.attempt));
+      if (failure) throw new Error(failure);
+      pending = blocked.filter(unit => !unitComplete(session, unit));
+    }
+  }
+
+
+  async function translateWindowFrom(windowStartMs) {
+    const YT = SK.YT;
+    const session = activeTranslationSession;
+    // 鎖在 await 設定之前就取。activation 還在讀 storage 時 seek 進來，
+    // 不能讓兩個 caller 都通過檢查再各自送出同一視窗。
+    if (!sessionIsCurrent(session) || !YT.active) return;
+    if (session.translatingWindows.has(windowStartMs)) return;
+    session.translatingWindows.add(windowStartMs);
+
+    let windowEndMs = windowStartMs + DEFAULT_YT_CONFIG.windowSizeS * 1000;
+    try {
+      const config = await getYtConfig();
+      if (!sessionIsCurrent(session) || !YT.active) return;
+
+      const windowSizeMs = (config.windowSizeS || 30) * 1000;
+      windowEndMs = windowStartMs + windowSizeMs;
+      // 標記「已排程翻譯到此位置」，防止 timeupdate 重複觸發
+      YT.translatedUpToMs = windowEndMs;
+
+      // v1.2.48: 若此視窗已確實翻過（Set 精確記錄），直接推進不送 API。
+      if (YT.translatedWindows.has(windowStartMs)) return;
+
+      const windowSegs = YT.rawSegments.filter(
+        s => s.startMs >= windowStartMs && s.startMs < windowEndMs
+      );
+
+      SK.sendLog('info', 'youtube', 'translateWindow start', {
+        windowStartMs, windowEndMs, segCount: windowSegs.length,
+        sessionOffsetMs: Date.now() - YT.sessionStartTime,
       });
-      YT.translatedUpToMs = catchUpNewStart;
-      _debugUpdate(`⚠️ 過期跳位 → ${Math.round(catchUpNewStart / 1000)}s（第 ${YT.staleSkipCount} 次）`);
-    }
+      if (config.debugToast && windowSegs.length > 0) {
+        SK.sendLog('info', 'youtube-debug', 'translateWindow texts', {
+          window: `${Math.round(windowStartMs/1000)}–${Math.round(windowEndMs/1000)}s`,
+          texts: windowSegs.map(s => ({ ms: s.startMs, norm: s.normText })),
+        });
+      }
+      _debugUpdate(`翻譯視窗 ${Math.round(windowStartMs/1000)}–${Math.round(windowEndMs/1000)}s（${windowSegs.length} 條）`);
 
-    // v1.2.44: 自適應 lookahead——根據剛完成視窗的 API 耗時動態調整下次觸發點。
-    // 若 lastApiMs > 設定值，下次提前觸發，確保 buffer 不會被 API 耗時吃光。
-    // 取 lastApiMs × 1.3（安全餘量 30%）與設定值的較大者，上限 60 秒。
-    if (YT.lastApiMs > 0) {
-      const configLookaheadMs = (YT.config?.lookaheadS ?? DEFAULT_YT_CONFIG.lookaheadS) * 1000;
-      const playbackRate = YT.videoEl?.playbackRate || 1;
-      const needed = Math.ceil(YT.lastApiMs * 1.3 * playbackRate);
-      YT.adaptiveLookaheadMs = Math.min(Math.max(needed, configLookaheadMs), 60000);
-    }
+      const preserve = true; // v1.2.38 起固定開啟，已移除設定頁 toggle
+      const allUnits = windowSegs.length > 0 ? buildTranslationUnits(windowSegs, preserve) : [];
+      if (allUnits.length > 0) {
+        await dispatchUnits(session, allUnits, windowStartMs, config);
+      }
+      if (!sessionIsCurrent(session) || !YT.active) return;
+      // 還有單位沒完成（這次失敗、仍在別的請求裡，或重疊群組還沒輪到）就不記這個視窗。
+      if (allUnits.some(unit => !unitComplete(session, unit))) return;
 
-    _debugUpdate(`視窗 ${Math.round(windowStartMs/1000)}–${Math.round(windowEndMs/1000)}s 完成（captionMap: ${YT.captionMap.size}）`);
+      YT.captionMapCoverageUpToMs = Math.max(YT.captionMapCoverageUpToMs, windowEndMs);
+      YT.translatedWindows.add(windowStartMs);
 
-    // 檢查是否還有未翻譯的字幕
-    const maxMs = YT.rawSegments.length > 0
-      ? YT.rawSegments[YT.rawSegments.length - 1].startMs
-      : 0;
-    if (YT.translatedUpToMs <= maxMs && YT.active) {
-      SK.sendLog('info', 'youtube', 'more captions remain', {
-        translatedUpToMs: YT.translatedUpToMs, maxMs,
-      });
-    }
+      // v1.2.45: API 完成時影片已經跑過這個視窗，就把翻譯起點跳到現在的視窗。
+      const catchUpVideoMs = YT.videoEl ? Math.floor(YT.videoEl.currentTime * 1000) : 0;
+      if (catchUpVideoMs > YT.translatedUpToMs) {
+        const catchUpNewStart = Math.floor(catchUpVideoMs / windowSizeMs) * windowSizeMs;
+        YT.staleSkipCount++;
+        SK.sendLog('warn', 'youtube', '⚠️ 視窗過期，跳位追趕', {
+          videoNowMs: catchUpVideoMs,
+          windowEnd:  YT.translatedUpToMs,
+          jumpTo:     catchUpNewStart,
+          staleSkipCount: YT.staleSkipCount,
+        });
+        YT.translatedUpToMs = catchUpNewStart;
+        _debugUpdate(`⚠️ 過期跳位 → ${Math.round(catchUpNewStart / 1000)}s（第 ${YT.staleSkipCount} 次）`);
+      }
 
+      if (YT.lastApiMs > 0) {
+        const configLookaheadMs = (YT.config?.lookaheadS ?? DEFAULT_YT_CONFIG.lookaheadS) * 1000;
+        const playbackRate = YT.videoEl?.playbackRate || 1;
+        const needed = Math.ceil(YT.lastApiMs * 1.3 * playbackRate);
+        YT.adaptiveLookaheadMs = Math.min(Math.max(needed, configLookaheadMs), 60000);
+      }
+
+      _debugUpdate(`視窗 ${Math.round(windowStartMs/1000)}–${Math.round(windowEndMs/1000)}s 完成（captionMap: ${YT.captionMap.size}）`);
+
+      const maxMs = YT.rawSegments.length > 0
+        ? YT.rawSegments[YT.rawSegments.length - 1].startMs
+        : 0;
+      if (YT.translatedUpToMs <= maxMs && YT.active) {
+        SK.sendLog('info', 'youtube', 'more captions remain', {
+          translatedUpToMs: YT.translatedUpToMs, maxMs,
+        });
+      }
+    } catch (err) {
+      if (!sessionIsCurrent(session) || !YT.active) return;
+      const message = err?.message || String(err);
+      SK.sendLog('error', 'youtube', 'window translation failed', { error: message });
+      // 失敗視窗不記 coverage、不加 translatedWindows。正在看的視窗才把錯誤留在畫面上。
+      if (windowIsOnScreen(windowStartMs, windowEndMs)) {
+        showCaptionFailure(message, windowStartMs, windowEndMs);
+      }
     } finally {
-      // v1.3.5: 統一清理——無論正常完成、!YT.active 提前 return 或例外，
-      // 都確保此視窗從「翻譯中」Set 移除，防止 per-window 防重入鎖死。
-      YT.translatingWindows.delete(windowStartMs);
+      // 只放掉這次 session 的鎖。換片後舊的 finally 不能清掉新影片的同一個視窗。
+      session.translatingWindows.delete(windowStartMs);
     }
   }
 
@@ -634,6 +904,7 @@
 
     const video = YT.videoEl;
     if (!video) return;
+    clearCaptionFailureIfOutside(video.currentTime * 1000);
 
     const config = YT.config || DEFAULT_YT_CONFIG;
     // v1.2.44: effectiveLookaheadMs 取設定值與自適應值的較大者。
@@ -695,6 +966,8 @@
     const config       = YT.config || DEFAULT_YT_CONFIG;
     const windowSizeMs = (config.windowSizeS || 30) * 1000;
     const newWindowStart = Math.floor(currentMs / windowSizeMs) * windowSizeMs;
+
+    clearCaptionFailureIfOutside(currentMs);
 
     // 不論向前或向後，一律重設翻譯起點（向後拖時讓 buffer 顯示回到合理值）
     YT.translatedUpToMs = newWindowStart;
@@ -762,51 +1035,51 @@
     }
   }
 
-  function replaceSegmentEl(el) {
-    if (!SK.YT.active) return;
-    const original = el.textContent.trim();
-    if (!original) return;
-    // 已含中日韓字元 → 這是我們設置的譯文被 characterData mutation 觸發回呼，直接跳過
-    if (RE_CJK.test(original)) return;
-    const key = normText(original);
+  function rememberSource(el) {
+    const live = el.textContent.trim();
+    if (!live || live === el.dataset.skShown) return;
+    // 畫面上的字已經不是上次畫上去的那句。先清掉舊 key，再決定要不要記新的。
+    // 中文過濾若留著舊 key，節點被改成「日本語」時會被蓋回上一句的譯文。
+    delete el.dataset.skOrig;
+    if (RE_CJK.test(live)) return;
+    el.dataset.skOrig = normText(live);
+  }
 
-    // 快取命中 → 瞬間替換
-    const cached = SK.YT.captionMap.get(key);
-    if (cached !== undefined) {
-      if (el.textContent !== cached) {
-        // v1.2.51: 第一次 cache hit = 使用者第一次「看到」翻譯字幕的時刻
-        const YT = SK.YT;
-        if (cached && !YT._firstCacheHitLogged) {
-          YT._firstCacheHitLogged = true;
-          SK.sendLog('info', 'youtube', '🎯 first translated subtitle visible', {
-            sessionOffsetMs: Date.now() - YT.sessionStartTime,  // 距 session 啟動幾 ms
-            videoNowMs: Math.round((YT.videoEl?.currentTime || 0) * 1000),
-            captionMapSize: YT.captionMap.size,
-            key: key.slice(0, 40),
-          });
+  // 一個字幕窗的每一行用它記住的原文 key，依 DOM 順序對到翻譯槽。
+  // 相同文字的兩行不會都吃到第 0 槽。窗裡的行數變了就整窗重畫。
+  function translationsFor(keys) {
+    const assigned = keys.map(key => (
+      key && SK.YT.captionMap.has(key) ? SK.YT.captionMap.get(key) : undefined
+    ));
+    const displays = SK.YT.groupDisplays;
+    if (!displays || displays.size === 0 || keys.length < 2) return assigned;
+    const exact = displays.get(keys.join('\n'));
+    if (exact && exact.lines.length === keys.length) return exact.lines.slice();
+    for (const group of displays.values()) {
+      if (!group.keys || group.keys.length < 2 || group.keys.length > keys.length) continue;
+      for (let start = 0; start <= keys.length - group.keys.length; start++) {
+        let matches = true;
+        for (let i = 0; i < group.keys.length; i++) {
+          if (keys[start + i] !== group.keys[i]) { matches = false; break; }
         }
-        // v1.2.58: 每次中文字幕出現都呼叫 hideCaptionStatus（冪等，無提示時直接 return）
-        // 修正：seek 後 _firstCacheHitLogged 已為 true，但 showCaptionStatus 可能已再次顯示，
-        // 只靠 !_firstCacheHitLogged gate 會導致新顯示的提示永遠不被移除。
-        if (cached) hideCaptionStatus();
-        el.textContent = cached;
-        // 同步展開字幕框（不用 rAF——新版 expandCaptionLine 純設 style，不需量測 layout；
-        // 若用 rAF，瀏覽器會先 paint 出「中文 + 舊 315px 容器」再展開，造成一幀閃爍）
-        if (cached) expandCaptionLine(el);
+        if (!matches) continue;
+        const next = assigned.slice();
+        for (let i = 0; i < group.lines.length; i++) next[start + i] = group.lines[i];
+        return next;
       }
-      return;
     }
+    return assigned;
+  }
 
-    // 快取未命中（尚未翻譯到的視窗）→ on-the-fly 備案
-    // v1.2.49: onTheFly 關閉時不送 API，等預翻完成自然命中快取即可
-    if (!SK.YT.config?.onTheFly) return;
-
-    // v1.2.40: 計入 debug 面板的 on-the-fly 累計（每個 key 只算一次，避免同一字幕重複計）
+  function queueOnTheFly(el, key) {
+    if (!key || !SK.YT.config?.onTheFly) return;
+    const live = el.textContent.trim();
+    if (!live || RE_CJK.test(live)) return;
     if (!_debugMissedKeys.has(key)) SK.YT.onTheFlyTotal++;
     if (SK.YT.config?.debugToast && !_debugMissedKeys.has(key)) {
       _debugMissedKeys.add(key);
       SK.sendLog('warn', 'youtube-debug', 'captionMap miss → on-the-fly', {
-        domText: original,
+        domText: live,
         normKey: key,
         captionMapSize: SK.YT.captionMap.size,
         rawSegCount: SK.YT.rawSegments.length,
@@ -818,41 +1091,91 @@
     SK.YT.batchTimer = setTimeout(flushOnTheFly, 300);
   }
 
+  function applyCaptionLine(el, translated, key) {
+    if (translated === undefined) {
+      queueOnTheFly(el, key);
+      return;
+    }
+    if (el.textContent === translated) return;
+    const YT = SK.YT;
+    if (translated && !YT._firstCacheHitLogged) {
+      YT._firstCacheHitLogged = true;
+      SK.sendLog('info', 'youtube', '🎯 first translated subtitle visible', {
+        sessionOffsetMs: Date.now() - YT.sessionStartTime,
+        videoNowMs: Math.round((YT.videoEl?.currentTime || 0) * 1000),
+        captionMapSize: YT.captionMap.size,
+        key: (key || '').slice(0, 40),
+      });
+    }
+    if (translated) hideCaptionStatus();
+    el.dataset.skShown = translated;
+    el.textContent = translated;
+    if (translated) expandCaptionLine(el);
+  }
+
+  function paintNodes(nodes) {
+    if (!nodes.length || !SK.YT.active) return;
+    for (const el of nodes) rememberSource(el);
+    const keys = nodes.map(el => el.dataset.skOrig || '');
+    const lines = translationsFor(keys);
+    nodes.forEach((el, index) => applyCaptionLine(el, lines[index], keys[index]));
+  }
+
+  function renderCaptionTree(node) {
+    if (!node || !SK.YT.active) return;
+    const windows = node.classList?.contains('caption-window')
+      ? [node]
+      : [...(node.querySelectorAll?.('.caption-window') || [])];
+    if (windows.length) {
+      for (const captionWindow of windows) {
+        paintNodes([...captionWindow.querySelectorAll('.ytp-caption-segment')]);
+      }
+      return;
+    }
+    const nodes = node.classList?.contains('ytp-caption-segment')
+      ? [node]
+      : [...(node.querySelectorAll?.('.ytp-caption-segment') || [])];
+    paintNodes(nodes);
+  }
+
+  function repaintCaptions() {
+    const root = document.querySelector('.ytp-caption-window-container')
+      || document.querySelector('#movie_player')
+      || document.body;
+    renderCaptionTree(root);
+  }
+
+  function captionMutationRoot(node) {
+    if (!node) return null;
+    const el = node.nodeType === 1 ? node : node.parentElement;
+    if (!el?.closest) return el || null;
+    return el.closest('.caption-window')
+      || el.closest('.ytp-caption-window-container')
+      || el;
+  }
+
   async function flushOnTheFly() {
     const YT = SK.YT;
     if (YT.pendingQueue.size === 0 || YT.flushing) return;
     YT.flushing = true;
 
+    const session = activeTranslationSession;
+    const config = YT.config;
+    const usageContext = captureUsageContext(config);
     const queue = new Map(YT.pendingQueue);
     YT.pendingQueue.clear();
-    const texts = Array.from(queue.keys());
+    const units = [...queue.keys()].map(key => ({ text: key, keys: [key] }));
 
-    if (YT.config?.debugToast) {
+    if (config?.debugToast) {
       SK.sendLog('info', 'youtube-debug', 'flushOnTheFly batch', {
-        count: texts.length,
-        texts,
+        count: units.length,
+        texts: units.map(unit => unit.text),
       });
     }
 
     try {
-      const res = await browser.runtime.sendMessage({
-        type: 'TRANSLATE_SUBTITLE_BATCH',
-        payload: { texts, glossary: null },
-      });
-      if (!res?.ok) throw new Error(res?.error || '翻譯失敗');
-      // v1.2.39: 累積並記錄 on-the-fly 批次用量
-      _logWindowUsage(texts.length, res.usage);
-
-      for (let i = 0; i < texts.length; i++) {
-        const key = texts[i];
-        const trans = res.result[i] || texts[i];
-        YT.captionMap.set(key, trans);
-        for (const el of (queue.get(key) || [])) {
-          if (document.contains(el) && normText(el.textContent) === key) {
-            el.textContent = trans;
-          }
-        }
-      }
+      // 跟時間軸同一條送翻路徑，引擎用目前的字幕設定，而不是固定 Gemini。
+      await sendSubtitleBatch(session, units, config, usageContext);
     } catch (err) {
       SK.sendLog('warn', 'youtube', 'on-the-fly flush error', { error: err.message });
     }
@@ -865,26 +1188,21 @@
     const YT = SK.YT;
     if (YT.observer) { YT.observer.disconnect(); YT.observer = null; }
 
-    // 先替換現有字幕
-    document.querySelectorAll('.ytp-caption-segment').forEach(replaceSegmentEl);
+    repaintCaptions();
 
     YT.observer = new MutationObserver((mutations) => {
-      for (const m of mutations) {
-        for (const node of m.addedNodes) {
-          if (node.nodeType !== Node.ELEMENT_NODE) continue;
-          if (node.classList.contains('ytp-caption-segment')) {
-            replaceSegmentEl(node);
-          } else {
-            node.querySelectorAll?.('.ytp-caption-segment').forEach(replaceSegmentEl);
-          }
+      const roots = new Set();
+      for (const mutation of mutations) {
+        for (const node of mutation.addedNodes) {
+          const root = captionMutationRoot(node);
+          if (root) roots.add(root);
         }
-        if (m.type === 'characterData') {
-          const parent = m.target.parentElement;
-          if (parent?.classList?.contains('ytp-caption-segment')) {
-            replaceSegmentEl(parent);
-          }
+        if (mutation.type === 'characterData') {
+          const root = captionMutationRoot(mutation.target.parentElement);
+          if (root) roots.add(root);
         }
       }
+      for (const root of roots) renderCaptionTree(root);
     });
 
     const root =
@@ -900,35 +1218,47 @@
     _debugUpdate(`Observer 已啟動（root: ${root.className?.slice(0,30) || root.tagName}）`);
   }
 
+
   // ─── v1.2.39: 用量累積與紀錄 ──────────────────────────────
   // 每次 TRANSLATE_SUBTITLE_BATCH 回傳後，累積到 YT.sessionUsage；
   // 同時立刻送出 LOG_USAGE（逐批紀錄，方便查看每段字幕的費用細目）。
 
-  function _logWindowUsage(batchTexts, usage) {
+  function captureUsageContext(config) {
+    const YT = SK.YT;
+    return {
+      session: activeTranslationSession,
+      url: location.href,
+      title: document.title,
+      videoId: YT.videoId || getVideoIdFromUrl(),
+      model: (config?.model || YT.config?.model) || undefined,
+    };
+  }
+
+  function _logWindowUsage(batchTexts, usage, context) {
     if (!usage || (usage.inputTokens === 0 && usage.cacheHits === 0)) return;
     const YT = SK.YT;
     const u = usage;
+    const recorded = context || captureUsageContext(YT.config);
 
-    // 累積 session 合計
-    YT.sessionUsage.inputTokens     += u.inputTokens     || 0;
-    YT.sessionUsage.outputTokens    += u.outputTokens    || 0;
-    YT.sessionUsage.cachedTokens    += u.cachedTokens    || 0;
-    YT.sessionUsage.billedInputTokens += u.billedInputTokens || 0;
-    YT.sessionUsage.billedCostUSD   += u.billedCostUSD   || 0;
-    YT.sessionUsage.segments        += batchTexts;
-    YT.sessionUsage.cacheHits       += u.cacheHits       || 0;
-
-    // 取得本次使用的模型名稱（from config，若設定了 ytModel 就帶入）
-    const model = (YT.config?.model) || undefined;
+    // 只有這一輪還在時才累進畫面上的 session 合計。用量紀錄本身用送出當下的影片。
+    if (sessionIsCurrent(recorded.session)) {
+      YT.sessionUsage.inputTokens     += u.inputTokens     || 0;
+      YT.sessionUsage.outputTokens    += u.outputTokens    || 0;
+      YT.sessionUsage.cachedTokens    += u.cachedTokens    || 0;
+      YT.sessionUsage.billedInputTokens += u.billedInputTokens || 0;
+      YT.sessionUsage.billedCostUSD   += u.billedCostUSD   || 0;
+      YT.sessionUsage.segments        += batchTexts;
+      YT.sessionUsage.cacheHits       += u.cacheHits       || 0;
+    }
 
     browser.runtime.sendMessage({
       type: 'LOG_USAGE',
       payload: {
-        url:   location.href,
-        title: document.title,
+        url:   recorded.url,
+        title: recorded.title,
         source: 'youtube-subtitle',
-        videoId: YT.videoId || getVideoIdFromUrl(),  // v1.4.18: 合併用 key
-        model,
+        videoId: recorded.videoId,  // v1.4.18: 合併用 key
+        model: recorded.model,
         inputTokens:      u.inputTokens     || 0,
         outputTokens:     u.outputTokens    || 0,
         cachedTokens:     u.cachedTokens    || 0,
@@ -956,11 +1286,13 @@
       YT.videoEl = null;
     }
     YT.active             = false;
+    retireTranslationSession();
     YT.translatingWindows = new Set();  // v1.2.54
     YT.translatedWindows  = new Set();  // v1.3.5: 補齊（原僅在 translateYouTubeSubtitles 重置）
     YT.translatedUpToMs   = 0;
     YT.rawSegments        = [];         // v1.3.5: 補齊（原僅在 yt-navigate-finish 重置）
     YT.captionMap         = new Map();
+    YT.groupDisplays      = new Map();
     YT.pendingQueue       = new Map();
     hideCaptionStatus(); // v1.2.55
     _debugRemove();
@@ -995,7 +1327,7 @@
     YT.staleSkipCount            = 0;    // v1.2.45
     YT.captionMapCoverageUpToMs  = 0;    // v1.2.46
     YT.translatedWindows         = new Set(); // v1.2.48
-    YT.translatingWindows        = new Set(); // v1.2.54
+    installTranslationSession();
     YT.onTheFlyTotal             = 0;
     YT.firstBatchSize            = 8;         // v1.2.50
     YT.lastLeadMs                = 0;         // v1.2.50
@@ -1020,7 +1352,7 @@
       const windowSizeMs = (config.windowSizeS || 30) * 1000;
       const windowStartMs = Math.floor(currentMs / windowSizeMs) * windowSizeMs;
       await translateWindowFrom(windowStartMs);
-      // hideCaptionStatus 由第一條中文字幕出現時觸發（replaceSegmentEl 內呼叫）
+      // hideCaptionStatus 由第一條中文字幕出現時觸發（整窗重畫時呼叫）
     } else {
       // 尚未攔截到字幕：CC 可能還沒開，或播放器尚未發出 XHR
       // → shinkansen-yt-captions 事件的 handler 會在字幕到來時接手翻譯
@@ -1064,8 +1396,10 @@
     if (YT.active) stopYouTubeTranslation(); // stopYouTubeTranslation 內已呼叫 hideCaptionStatus + _debugRemove
     hideCaptionStatus(); // v1.2.55: 確保 SPA 導航後殘留的提示也清掉
     _debugRemove(); // 確保即使非 active 狀態也清掉面板（內含 _debugMissedKeys.clear()）
+    retireTranslationSession();
     YT.rawSegments        = [];
     YT.captionMap         = new Map();
+    YT.groupDisplays      = new Map();
     YT.pendingQueue       = new Map();      // v1.3.5: 確保清理 on-the-fly 佇列
     YT.translatedUpToMs   = 0;
     YT.translatedWindows  = new Set();      // v1.3.5: 明確重置（原在 translateYouTubeSubtitles 重置）

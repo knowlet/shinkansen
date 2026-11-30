@@ -633,6 +633,8 @@ async function handleTranslate(payload, sender, geminiOverrides = {}, pricingOve
   });
   return {
     result,
+    // 這次實際打到的模型。字幕覆寫是空的時候，content 端不能改記成稍後切換的全域模型。
+    model: modelStr,
     usage: {
       // 原始（未套 implicit cache 折扣）數字，保留給 content 端算 hit% / saved%
       inputTokens: batchUsage.inputTokens,
@@ -659,7 +661,7 @@ async function handleTranslate(payload, sender, geminiOverrides = {}, pricingOve
 async function handleTranslateGoogle(payload, sender, cacheSuffix) {
   const texts = payload?.texts;
   if (!Array.isArray(texts) || texts.length === 0) {
-    return { result: [], usage: { engine: 'google', chars: 0 } };
+    return { result: [], model: 'google-translate', usage: { engine: 'google', chars: 0 } };
   }
 
   // 1. 先查快取（與 Gemini 快取共用 cache module，但 key suffix 不同）
@@ -721,6 +723,7 @@ async function handleTranslateGoogle(payload, sender, cacheSuffix) {
 
   return {
     result,
+    model: 'google-translate',
     usage: { engine: 'google', chars: totalChars, cacheHits },
   };
 }
