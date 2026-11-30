@@ -33,6 +33,22 @@ test('rejects a later invalid group rather than returning partial translations',
   expect(calls).toBe(2);
 });
 
+test('rejects an empty response for a final one-input group', async () => {
+  const encodedSep = encodeURIComponent(SEP).length;
+  const maxEncoded = 5500;
+  const tail = 'tail';
+  const tailEncoded = encodeURIComponent(tail).length + encodedSep;
+  const head = 'a'.repeat(maxEncoded - encodedSep - tailEncoded + 1);
+  let calls = 0;
+  globalThis.fetch = async () => {
+    calls++;
+    const body = calls === 1 ? [[['甲']]] : [[]];
+    return { ok: true, json: async () => body };
+  };
+  await expect(translateGoogleBatch([head, tail])).rejects.toThrow(/expected 1, received 0/);
+  expect(calls).toBe(2);
+});
+
 test('preserves correctly aligned responses and character accounting', async () => {
   globalThis.fetch = async () => ({ ok: true, json: async () => [[['第一段'], [SEP], ['第二段']]] });
   await expect(translateGoogleBatch(['first', 'second'])).resolves.toEqual({

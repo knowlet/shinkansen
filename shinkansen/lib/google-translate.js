@@ -71,10 +71,11 @@ async function _fetchTranslate(text) {
   const data = await resp.json();
   // 回應格式：[[[譯文片段, 原文片段, ...], ...], ...]
   // 取 data[0] 的所有陣列元素的第一個欄位串接即完整譯文
-  const full = (data[0] || [])
-    .filter(Array.isArray)
-    .map(chunk => chunk[0] || '')
-    .join('');
+  const chunks = (data[0] || []).filter(Array.isArray);
+  // 零個 chunk 不是一段空譯文。''.split(SEP) 會得到 ['']，
+  // 單段 group 的數量檢查會放行，整批就被當成翻完。
+  if (chunks.length === 0) return [];
+  const full = chunks.map(chunk => chunk[0] || '').join('');
 
   return full.split(SEP);
 }
