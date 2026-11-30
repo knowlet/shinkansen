@@ -196,44 +196,42 @@
     return restored;
   };
 
-  // textContent 只換掉文字節點。失敗段落沒有 translated 標記，這次變動
-  // 不會被「新增元素」的條件看到，排程重掃結束後新文字就再也不會送出。
-  function failedFragmentTextChanged(node) {
-    const ranges = STATE.sessionFailureRanges;
-    if (!ranges || !node) return false;
+  // 失敗記在區塊元素上。childList 的目標是父元素，新增的常常是文字節點，
+  // 所以要比對這次變動碰到的節點，以及它們的兄弟，再往上看區塊。
+  function nodesTouchedByMutation(mutation) {
+    const nodes = [];
+    const push = (node) => { if (node) nodes.push(node); };
+    push(mutation.target);
+    if (mutation.type === 'childList') {
+      mutation.addedNodes.forEach(push);
+      mutation.removedNodes.forEach(push);
+      mutation.addedNodes.forEach(node => push(node.previousSibling));
+      mutation.addedNodes.forEach(node => push(node.nextSibling));
+      mutation.removedNodes.forEach(node => push(node.previousSibling));
+      mutation.removedNodes.forEach(node => push(node.nextSibling));
+    }
+    return nodes;
+  }
+
+  function failedBlockTextChanged(node) {
+    const failed = STATE.sessionFailures;
+    if (!failed || !node) return false;
     let el = node.nodeType === 1 ? node : node.parentElement;
     while (el) {
-      const list = ranges.get(el);
-      if (list) {
-        for (const range of list) {
-          if (!SK.nodeInsideFailureRange(node, range)) continue;
-          const current = SK.unitRequestText({
-            kind: 'fragment',
-            startNode: range.startNode,
-            endNode: range.endNode,
-          });
-          if (current !== range.text) return true;
-        }
+      if (failed.has(el)) {
+        const recorded = failed.get(el);
+        const live = SK.blockRequestTexts(el);
+        if (!live.has(recorded)) return true;
       }
-      el = el.parentElement;
+      el = el.parentElement || null;
     }
     return false;
   }
 
   function failedParagraphTextChanged(mutation) {
-    const failed = STATE.sessionFailures;
-    if (!failed) return false;
+    if (!STATE.sessionFailures) return false;
     if (mutation.type !== 'characterData' && mutation.type !== 'childList') return false;
-    if (failedFragmentTextChanged(mutation.target)) return true;
-    let node = mutation.target;
-    while (node) {
-      if (failed.has(node)) {
-        if (node.nodeType !== 1) return (node.textContent || '') !== failed.get(node);
-        return SK.unitRequestText({ el: node }) !== failed.get(node);
-      }
-      node = node.parentElement || null;
-    }
-    return false;
+    return nodesTouchedByMutation(mutation).some(failedBlockTextChanged);
   }
 
   function onSpaObserverMutations(mutations) {

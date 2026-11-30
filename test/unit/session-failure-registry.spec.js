@@ -260,6 +260,72 @@ test('a delayed success from an aborted session does not overwrite the next tran
   }
 });
 
+test('a glossary wait does not let the first engine adopt the next session', async () => {
+  const TEXT = 'Hello from the paragraph both engines try to translate.';
+  let releaseSettings;
+  const settingsGate = new Promise(resolve => { releaseSettings = resolve; });
+  let releaseGlossary;
+  const glossaryGate = new Promise(resolve => { releaseGlossary = resolve; });
+  const requests = [];
+  let sawGlossary = false;
+  const win = loadPage(
+    `<!DOCTYPE html><html lang="en"><body><article><p id="item">${TEXT}</p></article></body></html>`,
+  );
+  installBrowser(win, async (msg) => {
+    if (msg?.type === 'EXTRACT_GLOSSARY') {
+      sawGlossary = true;
+      await glossaryGate;
+      return { ok: true, glossary: [] };
+    }
+    if (msg?.type === 'TRANSLATE_BATCH_GOOGLE' || msg?.type === 'TRANSLATE_BATCH') {
+      const texts = [...(msg.payload?.texts || [])];
+      requests.push({ type: msg.type, texts });
+      const result = msg.type === 'TRANSLATE_BATCH_GOOGLE' ? '谷歌譯文' : '舊的譯文';
+      return {
+        ok: true,
+        result: [result],
+        usage: { engine: msg.type === 'TRANSLATE_BATCH_GOOGLE' ? 'google' : 'gemini', chars: 4, cacheHits: 0, inputTokens: 1, outputTokens: 1 },
+      };
+    }
+    return { ok: true };
+  });
+
+  try {
+    prepareDom(win);
+    win.__SK.sha1 = async () => 'abc123';
+    win.browser.storage.sync.get = async () => {
+      await settingsGate;
+      return {
+        skipTraditionalChinesePage: true,
+        glossary: { enabled: true, skipThreshold: 0, blockingThreshold: 0, timeoutMs: 60000 },
+      };
+    };
+    win.__SK.RESCAN_DELAYS_MS = [60000, 60000];
+    const gemini = win.__SK.translatePage();
+    const google = win.__SK.translatePageGoogle();
+    await flushMicrotasks();
+    expect(requests).toEqual([]);
+
+    releaseSettings();
+    await expect.poll(() => sawGlossary).toBe(true);
+    const paragraph = win.document.getElementById('item');
+    await expect.poll(() => paragraph.textContent).toBe('谷歌譯文');
+
+    releaseGlossary();
+    await gemini;
+    await google;
+    expect(paragraph.textContent).toBe('谷歌譯文');
+    expect(requests.map(call => call.type)).toEqual(['TRANSLATE_BATCH_GOOGLE']);
+    expect(win.__SK.STATE.translatedBy).toBe('google');
+  } finally {
+    releaseSettings();
+    releaseGlossary();
+    win.__SK?.cancelRescan?.();
+    win.__SK?.stopSpaObserver?.();
+    win.close();
+  }
+});
+
 test('an edit inside a failed fragment is sent after the scheduled rescans', async () => {
   const EM = 'inside the emphasis';
   const EDITED = 'changed emphasis wording';
@@ -298,9 +364,98 @@ test('an edit inside a failed fragment is sent after the scheduled rescans', asy
     win.document.getElementById('em').textContent = EDITED;
     await expect.poll(() => requests.some(texts => texts.some(text => text.includes(EDITED)))).toBe(true);
     expect(requests.filter(texts => texts.some(text => text.includes(EM) && !text.includes(EDITED)))).toHaveLength(1);
+    expect(win.__SK.STATE.sessionFailures.has(win.document.getElementById('host'))).toBe(false);
   } finally {
     win.__SK?.cancelRescan?.();
     win.__SK?.stopSpaObserver?.();
+    win.close();
+  }
+});
+
+test('replacing the trailing text node of a failed fragment is sent after the scheduled rescans', async () => {
+  const ENDING = 'and the trailing words.';
+  const EDITED = 'and the edited ending.';
+  const requests = [];
+  const win = loadPage(
+    `<!DOCTYPE html><html lang="en"><body>
+      <div id="host">Hello from the fragment start <em id="em">inside the emphasis</em> ${ENDING}</div>
+    </body></html>`,
+  );
+  installBrowser(win, async (msg) => {
+    if (msg?.type !== 'TRANSLATE_BATCH_GOOGLE') return { ok: true };
+    const texts = [...(msg.payload?.texts || [])];
+    requests.push(texts);
+    if (texts.some(text => text.includes(ENDING))) {
+      return { ok: false, error: 'Google Translate segment count mismatch: expected 1, received 0' };
+    }
+    return {
+      ok: true,
+      result: texts.map(text => `譯:${text}`),
+      usage: { engine: 'google', chars: texts.join('').length, cacheHits: 0 },
+    };
+  });
+
+  try {
+    prepareDom(win);
+    win.__SK.RESCAN_DELAYS_MS = [0, 0];
+    win.__SK.SPA_OBSERVER_DEBOUNCE_MS = 0;
+    await win.__SK.translatePageGoogle();
+    expect(requests.some(texts => texts.some(text => text.includes(ENDING)))).toBe(true);
+    const beforeEdit = requests.length;
+
+    await flushMacrotask();
+    await flushMacrotask();
+    expect(requests).toHaveLength(beforeEdit);
+
+    const host = win.document.getElementById('host');
+    const trailing = host.lastChild;
+    expect(trailing.nodeType).toBe(win.Node.TEXT_NODE);
+    host.replaceChild(win.document.createTextNode(` ${EDITED}`), trailing);
+    await expect.poll(() => requests.some(texts => texts.some(text => text.includes(EDITED)))).toBe(true);
+    expect(requests.filter(texts => texts.some(text => text.includes(ENDING)))).toHaveLength(1);
+    expect(win.__SK.STATE.sessionFailures.has(host)).toBe(false);
+  } finally {
+    win.__SK?.cancelRescan?.();
+    win.__SK?.stopSpaObserver?.();
+    win.close();
+  }
+});
+
+test('a failed block keeps the latest text and drops it after success', async () => {
+  const win = loadPage('<!DOCTYPE html><html lang="en"><body></body></html>');
+  installBrowser(win, async () => ({ ok: true }));
+  try {
+    prepareDom(win);
+    win.__SK.STATE.translatedBy = 'google';
+    const session = win.__SK.STATE.sessionFailures;
+    const host = win.document.createElement('div');
+    win.document.body.appendChild(host);
+    const detached = [];
+    let latest = '';
+    for (let i = 0; i < 5; i += 1) {
+      latest = `Hello from fragment attempt ${i} with enough words.`;
+      host.textContent = latest;
+      detached.push(host.firstChild);
+      const unit = {
+        kind: 'fragment',
+        el: host,
+        startNode: host.firstChild,
+        endNode: host.firstChild,
+      };
+      win.__SK.recordSessionFailures([unit], [win.__SK.unitRequestText(unit)], session);
+    }
+    expect(typeof session.get(host)).toBe('string');
+    expect(session.get(host)).toContain('attempt 4');
+    expect(win.__SK.STATE.sessionFailureRanges).toBeUndefined();
+    expect(detached.slice(0, 4).every(node => !node.isConnected)).toBe(true);
+    win.__SK.forgetSessionFailures([{
+      kind: 'fragment',
+      el: host,
+      startNode: host.firstChild,
+      endNode: host.firstChild,
+    }], session);
+    expect(session.has(host)).toBe(false);
+  } finally {
     win.close();
   }
 });

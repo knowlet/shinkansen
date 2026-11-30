@@ -35,17 +35,18 @@ if (window.__shinkansen_loaded) {
     // v1.4.12: 記錄本次翻譯使用的 preset slot（1/2/3），供 SPA 導航續翻 + 跨 tab sticky 用。
     // null = 非 preset 觸發（例如 autoTranslate 白名單、popup 按鈕舊路徑）。
     stickySlot: null,
-    // 這次翻譯失敗的段落。key 是 DOM 節點（弱引用，卸下的節點可被回收），
-    // value 是該次請求送出的原文。session 一開始就換成新的 WeakMap。
+    // 這次翻譯失敗的段落。key 是區塊元素（弱引用），value 是最近一次
+    // 送出的原文。不記文字節點：父元素還活著時，那些節點和子樹會被留住。
     sessionFailures: new WeakMap(),
-    // fragment 失敗記在父元素上，範圍是 startNode..endNode。
-    // 只盯第一個節點會漏掉後面兄弟節點裡的文字修改。
-    sessionFailureRanges: new WeakMap(),
   };
 
-  SK.failedUnitNode = function failedUnitNode(unit) {
+  // 失敗記在區塊上，不記在某個文字節點或一段兄弟範圍上。
+  // fragment 的區塊是它的容器；一般段落的區塊就是該元素。
+  SK.failureBlock = function failureBlock(unit) {
     if (!unit) return null;
-    return unit.kind === 'fragment' ? (unit.startNode || null) : (unit.el || null);
+    if (unit.el && unit.el.nodeType === 1) return unit.el;
+    const parent = unit.startNode && unit.startNode.parentElement;
+    return parent && parent.nodeType === 1 ? parent : null;
   };
 
   // 與 translateUnits / translateUnitsGoogle 送出前的序列化相同，用來比對失敗時的原文。
@@ -67,49 +68,46 @@ if (window.__shinkansen_loaded) {
     if (!session || session !== SK.STATE.sessionFailures) return;
     const list = units || [];
     for (let i = 0; i < list.length; i++) {
-      const node = SK.failedUnitNode(list[i]);
+      const block = SK.failureBlock(list[i]);
       const text = texts?.[i];
-      if (node && typeof text === 'string') session.set(node, text);
-      if (list[i]?.kind === 'fragment' && list[i].startNode && typeof text === 'string') {
-        const parent = list[i].startNode.parentNode;
-        if (!parent || parent.nodeType !== 1) continue;
-        let ranges = SK.STATE.sessionFailureRanges.get(parent);
-        if (!ranges) {
-          ranges = [];
-          SK.STATE.sessionFailureRanges.set(parent, ranges);
-        }
-        ranges.push({
-          startNode: list[i].startNode,
-          endNode: list[i].endNode || list[i].startNode,
-          text,
-        });
-      }
+      // 卸下的區塊不再登記。同一區塊只留最新的一次原文，不把舊端點堆上去。
+      if (!block || !block.isConnected || typeof text !== 'string') continue;
+      session.set(block, text);
+    }
+  };
+
+  SK.forgetSessionFailures = function forgetSessionFailures(units, session) {
+    if (!session || session !== SK.STATE.sessionFailures) return;
+    const list = units || [];
+    for (let i = 0; i < list.length; i++) {
+      const block = SK.failureBlock(list[i]);
+      if (block) session.delete(block);
     }
   };
 
   SK.clearSessionFailures = function clearSessionFailures() {
     SK.STATE.sessionFailures = new WeakMap();
-    SK.STATE.sessionFailureRanges = new WeakMap();
   };
 
-  SK.nodeInsideFailureRange = function nodeInsideFailureRange(node, range) {
-    if (!node || !range?.startNode) return false;
-    let cur = range.startNode;
-    while (cur) {
-      if (cur === node || (cur.nodeType === 1 && cur.contains(node))) return true;
-      if (cur === range.endNode) break;
-      cur = cur.nextSibling;
+  SK.blockRequestTexts = function blockRequestTexts(block) {
+    const texts = new Set();
+    if (!block) return texts;
+    const parent = block.parentElement || block;
+    if (typeof SK.collectParagraphs === 'function') {
+      for (const unit of SK.collectParagraphs(parent)) {
+        if (SK.failureBlock(unit) === block) texts.add(SK.unitRequestText(unit));
+      }
     }
-    return false;
+    return texts;
   };
 
   SK.excludeSessionFailures = function excludeSessionFailures(units) {
     const failed = SK.STATE.sessionFailures;
     if (!failed) return units;
     return units.filter(unit => {
-      const node = SK.failedUnitNode(unit);
-      if (!node) return true;
-      const recorded = failed.get(node);
+      const block = SK.failureBlock(unit);
+      if (!block) return true;
+      const recorded = failed.get(block);
       if (recorded === undefined) return true;
       return SK.unitRequestText(unit) !== recorded;
     });

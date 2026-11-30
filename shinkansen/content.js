@@ -192,9 +192,10 @@
 
   // ─── translateUnits ──────────────────────────────────
 
-  SK.translateUnits = async function translateUnits(units, { onProgress, glossary, signal, modelOverride } = {}) {
-    const failureSession = SK.STATE.sessionFailures;
-    const pageSession = STATE.pageTranslation;
+  SK.translateUnits = async function translateUnits(units, { onProgress, glossary, signal, modelOverride, session } = {}) {
+    // session 由這一輪翻譯開始時建立並傳進來。await 之後不再讀全域上的 session。
+    const pageSession = session || null;
+    const failureSession = pageSession ? pageSession.failures : null;
     const total = units.length;
     const serialized = units.map(unit => {
       if (unit.kind === 'fragment') {
@@ -229,6 +230,17 @@
       }
     } catch (_) { /* 保持 default */ }
 
+    if (pageSession && !pageResponseIsCurrent(signal, pageSession)) {
+      return {
+        done: 0, total, failures: [],
+        pageUsage: {
+          inputTokens: 0, outputTokens: 0, cachedTokens: 0, costUSD: 0,
+          billedInputTokens: 0, billedCostUSD: 0, cacheHits: 0,
+        },
+        rpdWarning: false,
+      };
+    }
+
     let done = 0;
     const pageUsage = {
       inputTokens: 0, outputTokens: 0, cachedTokens: 0, costUSD: 0,
@@ -244,7 +256,7 @@
     SK.sendLog('info', 'translate', 'translateUnits start', { batches: jobs.length, total, maxConcurrent });
 
     await runWithConcurrency(jobs, maxConcurrent, async (job) => {
-      if (signal?.aborted) return;
+      if (!pageResponseIsCurrent(signal, pageSession)) return;
       const batchIdx = jobs.indexOf(job);
       const t0 = Date.now();
       SK.sendLog('info', 'translate', `batch ${batchIdx + 1}/${jobs.length} start`, { units: job.texts.length, chars: job.chars });
@@ -259,7 +271,7 @@
             setTimeout(() => reject(new Error(`批次逾時（${BATCH_TIMEOUT_MS / 1000}s）`)), BATCH_TIMEOUT_MS)
           ),
         ]);
-        if (!providerResponseIsCurrent(signal, failureSession, pageSession)) return;
+        if (!pageResponseIsCurrent(signal, pageSession)) return;
         const elapsed = Date.now() - t0;
         const cacheHit = response?.usage?.cacheHits || 0;
         const apiCalls = job.texts.length - cacheHit;
@@ -277,10 +289,17 @@
         }
         if (response.rpdExceeded) rpdWarning = true;
         if (response.hadMismatch) hadAnyMismatch = true;
-        translations.forEach((tr, j) => SK.injectTranslation(job.units[j], tr, job.slots[j]));
+        const injected = [];
+        translations.forEach((tr, j) => {
+          if (!tr) return;
+          SK.injectTranslation(job.units[j], tr, job.slots[j]);
+          injected.push(job.units[j]);
+        });
+        SK.forgetSessionFailures(injected, failureSession);
         done += job.texts.length;
         if (onProgress) onProgress(done, total, hadAnyMismatch);
       } catch (err) {
+        if (!pageResponseIsCurrent(signal, pageSession)) return;
         const elapsed = Date.now() - t0;
         SK.sendLog('error', 'translate', `batch ${batchIdx + 1}/${jobs.length} FAILED`, { elapsed, start: job.start, error: err.message });
         failures.push({ start: job.start, count: job.texts.length, error: err.message });
@@ -318,9 +337,10 @@
 
   function beginPageTranslation() {
     pageTranslationSeq += 1;
-    const session = { id: pageTranslationSeq };
+    const failures = new WeakMap();
+    const session = { id: pageTranslationSeq, failures };
     STATE.pageTranslation = session;
-    SK.clearSessionFailures();
+    STATE.sessionFailures = failures;
     return session;
   }
 
@@ -328,12 +348,12 @@
     return !!session && STATE.pageTranslation === session;
   }
 
-  // 回應一回到就要看。等到整頁翻譯結束才查，這一批已經把 DOM 和進度寫進去了。
-  function providerResponseIsCurrent(signal, failureSession, pageSession) {
+  // 有傳 session 的呼叫，只在那個物件仍是這一輪時才送出或寫入。
+  // 沒有 session 的呼叫不是頁面翻譯，送出前不再去讀全域上的那一輪。
+  function pageResponseIsCurrent(signal, session) {
     if (signal?.aborted) return false;
-    if (failureSession !== SK.STATE.sessionFailures) return false;
-    if (pageSession && STATE.pageTranslation !== pageSession) return false;
-    return true;
+    if (!session) return true;
+    return STATE.pageTranslation === session;
   }
 
   function endPageTranslation(session, controller) {
@@ -527,13 +547,8 @@
       }
     }
 
-    SK.showToast('loading', `${labelPrefix}翻譯中… 0 / ${total}`, {
-      progress: 0,
-      startTimer: true,
-    });
-
     try {
-      if (!glossary && STATE._glossaryPromise) {
+      if (!glossary && STATE._glossaryPromise && pageTranslationIsCurrent(pageSession) && !abortSignal.aborted) {
         try {
           glossary = await Promise.race([
             STATE._glossaryPromise,
@@ -543,15 +558,30 @@
         STATE._glossaryPromise = null;
       }
 
-      const { done, failures, pageUsage, rpdWarning } = await SK.translateUnits(units, {
-        glossary,
-        signal: abortSignal,
-        modelOverride: options.modelOverride || null,
-        onProgress: (d, t, mismatch) => SK.showToast('loading', `${labelPrefix}翻譯中… ${d} / ${t}`, {
-          progress: d / t,
-          mismatch: !!mismatch,
-        }),
-      });
+      // 術語表等待期間，另一輪翻譯可能已經開始。那一輪的 session 才是現在的主人。
+      let done = 0;
+      let failures = [];
+      let pageUsage = {
+        inputTokens: 0, outputTokens: 0, cachedTokens: 0, costUSD: 0,
+        billedInputTokens: 0, billedCostUSD: 0, cacheHits: 0,
+      };
+      let rpdWarning = false;
+      if (pageTranslationIsCurrent(pageSession) && !abortSignal.aborted) {
+        SK.showToast('loading', `${labelPrefix}翻譯中… 0 / ${total}`, {
+          progress: 0,
+          startTimer: true,
+        });
+        ({ done, failures, pageUsage, rpdWarning } = await SK.translateUnits(units, {
+          session: pageSession,
+          glossary,
+          signal: abortSignal,
+          modelOverride: options.modelOverride || null,
+          onProgress: (d, t, mismatch) => SK.showToast('loading', `${labelPrefix}翻譯中… ${d} / ${t}`, {
+            progress: d / t,
+            mismatch: !!mismatch,
+          }),
+        }));
+      }
 
       if (abortSignal.aborted) {
         SK.sendLog('info', 'translate', 'translation aborted', { done, total });
@@ -706,9 +736,9 @@
   // <a> 連結（【N】/【/N】）與 atomic 元素（【*N】），其餘 span/b/i/abbr 直接取文字。
   // 相比 v1.4.1 的 serializeWithPlaceholders+⟦→【 轉換，本版大幅減少標記數量
   // （通常 2-4 個，而非 10+），Google MT 不再被過多標記搞亂位置。
-  SK.translateUnitsGoogle = async function translateUnitsGoogle(units, { onProgress, signal } = {}) {
-    const failureSession = SK.STATE.sessionFailures;
-    const pageSession = STATE.pageTranslation;
+  SK.translateUnitsGoogle = async function translateUnitsGoogle(units, { onProgress, signal, session } = {}) {
+    const pageSession = session || null;
+    const failureSession = pageSession ? pageSession.failures : null;
     const total = units.length;
 
     // ── 序列化：只標 <a> 連結與 atomic 元素（footnote sup 等），其餘取純文字 ──
@@ -733,7 +763,7 @@
     SK.sendLog('info', 'translate', 'translateUnitsGoogle start', { batches: jobs.length, total });
 
     await runWithConcurrency(jobs, 5, async (job) => {
-      if (signal?.aborted) return;
+      if (!pageResponseIsCurrent(signal, pageSession)) return;
       const batchIdx = jobs.indexOf(job);
       try {
         const response = await Promise.race([
@@ -745,10 +775,11 @@
             setTimeout(() => reject(new Error('批次逾時（90s）')), BATCH_TIMEOUT_MS)
           ),
         ]);
-        if (!providerResponseIsCurrent(signal, failureSession, pageSession)) return;
+        if (!pageResponseIsCurrent(signal, pageSession)) return;
         if (!response?.ok) throw new Error(response?.error || '未知錯誤');
         totalChars += response.usage?.chars || 0;
         const translations = response.result;
+        const injected = [];
         translations.forEach((tr, j) => {
           const unit = job.units[j];
           if (!tr) return;
@@ -758,10 +789,13 @@
             ? SK.restoreGoogleTranslateMarkers(tr)
             : tr;
           SK.injectTranslation(unit, restored, slots || []);
+          injected.push(unit);
         });
+        SK.forgetSessionFailures(injected, failureSession);
         done += job.texts.length;
         if (onProgress) onProgress(done, total);
       } catch (err) {
+        if (!pageResponseIsCurrent(signal, pageSession)) return;
         SK.sendLog('error', 'translate', `google batch ${batchIdx + 1} FAILED`, { error: err.message });
         failures.push({ start: job.start, count: job.texts.length, error: err.message });
         SK.recordSessionFailures(job.units, job.texts, failureSession);
@@ -777,8 +811,10 @@
 
   // 自動 rescan 只走使用者這次選的引擎。translatedBy 還沒定時不送 Gemini。
   SK.translateSessionUnits = async function translateSessionUnits(units, options) {
-    if (STATE.translatedBy === 'google') return SK.translateUnitsGoogle(units, options);
-    if (STATE.translatedBy === 'gemini') return SK.translateUnits(units, options);
+    const session = STATE.pageTranslation;
+    const owned = { ...(options || {}), session };
+    if (STATE.translatedBy === 'google') return SK.translateUnitsGoogle(units, owned);
+    if (STATE.translatedBy === 'gemini') return SK.translateUnits(units, owned);
     SK.sendLog('warn', 'translate', 'rescan has no session engine; skipping', { units: units.length });
     return { done: 0, total: units.length, failures: [] };
   };
@@ -859,6 +895,7 @@
 
     try {
       const { done, failures, chars } = await SK.translateUnitsGoogle(units, {
+        session: pageSession,
         signal: abortSignal,
         onProgress: (d, t) => SK.showToast('loading', `${labelPrefix}Google 翻譯中… ${d} / ${t}`, {
           progress: d / t,
