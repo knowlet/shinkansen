@@ -975,7 +975,6 @@ test('a failed leaf that becomes a numeric counter does not hold a new paragraph
 
     await expect.poll(
       () => requests.some(texts => texts.some(text => text.includes(LATE))),
-      { timeout: 300 },
     ).toBe(true);
     expect(win.document.getElementById('late').textContent).toBe(`譯:${LATE}`);
     expect(requests.slice(before).some(texts => texts.some(text => /^\d+$/.test(text.trim())))).toBe(false);

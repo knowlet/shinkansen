@@ -303,7 +303,9 @@
             let capturedLinks = 0;
             for (const container of containerKids) {
               for (const child of Array.from(container.children)) {
-                if (!isBlockContainerLink(child)) continue;
+                if (child.tagName !== 'A' || seen.has(child)) continue;
+                if (child.hasAttribute('data-shinkansen-translated')) continue;
+                if (!SK.isVisible(child) || !isCandidateText(child)) continue;
                 results.push({ kind: 'element', el: child });
                 seen.add(child);
                 capturedLinks++;
@@ -336,35 +338,6 @@
       seen.add(node);
     }
 
-    // 整頁補抓用的資格。失敗紀錄只指出節點，scoped 對那個節點呼叫同一個函式。
-    function blockAcceptsContainerLinks(block) {
-      if (!block || block.nodeType !== 1) return false;
-      if (SK.HARD_EXCLUDE_TAGS.has(block.tagName)) return false;
-      if (block.tagName === 'PRE' && block.querySelector('code')) return false;
-      if (block.hasAttribute('data-shinkansen-translated')) return false;
-      if (!SK.BLOCK_TAGS_SET.has(block.tagName)) return false;
-      if (isInsideExcludedContainer(block)) return false;
-      if (!SK.WIDGET_CHECK_EXEMPT_TAGS.has(block.tagName) && isInteractiveWidgetContainer(block)) return false;
-      if (!SK.isVisible(block)) return false;
-      if (
-        block.querySelector('img, picture, video') &&
-        Array.from(block.children).some(child => SK.CONTAINER_TAGS.has(child.tagName))
-      ) return false;
-      if (SK.containsBlockDescendant(block)) return false;
-      if (!isCandidateText(block)) return false;
-      if (fragmentExtracted.has(block)) return false;
-      return true;
-    }
-
-    function isBlockContainerLink(el) {
-      if (!el || el.nodeType !== 1 || el.tagName !== 'A' || seen.has(el)) return false;
-      if (el.hasAttribute('data-shinkansen-translated')) return false;
-      if (!SK.isVisible(el) || !isCandidateText(el)) return false;
-      const container = el.parentElement;
-      if (!container || !SK.CONTAINER_TAGS.has(container.tagName)) return false;
-      return blockAcceptsContainerLinks(container.parentElement);
-    }
-
     function isIncludeSelector(el) {
       if (!el || el.nodeType !== 1 || seen.has(el)) return false;
       if (typeof el.matches !== 'function' || !el.matches(SK.INCLUDE_BY_SELECTOR)) return false;
@@ -394,13 +367,25 @@
       return (el.tagName === 'DIV' || el.tagName === 'SPAN') && el.children.length === 0;
     }
 
-    function isGridLeaf(el) {
-      if (!el || el.nodeType !== 1 || seen.has(el)) return false;
-      if (el.hasAttribute('data-shinkansen-translated')) return false;
-      const td = typeof el.closest === 'function' ? el.closest('table[role="grid"] td') : null;
-      if (!td || td === el) return false;
+    function insideGrid(td) {
+      let node = td.parentElement;
+      while (node && node !== document.body) {
+        if (node.tagName === 'TABLE' && node.getAttribute('role') === 'grid') return true;
+        node = node.parentElement;
+      }
+      return false;
+    }
+
+    function qualifyingGridCell(td) {
+      if (!td || td.tagName !== 'TD' || !insideGrid(td)) return false;
       if ((td.innerText || '').trim().length < 20) return false;
       if (td.hasAttribute('data-shinkansen-translated')) return false;
+      return true;
+    }
+
+    function isGridLeafOf(el, td) {
+      if (!el || el === td || seen.has(el)) return false;
+      if (el.hasAttribute('data-shinkansen-translated')) return false;
       for (const child of el.children) {
         if ((child.innerText || '').trim().length >= 15) return false;
       }
@@ -409,8 +394,16 @@
       return true;
     }
 
+    function isGridLeaf(el) {
+      let node = el && el.parentElement;
+      while (node && node !== document.body) {
+        if (node.tagName === 'TD' && qualifyingGridCell(node) && isGridLeafOf(el, node)) return true;
+        node = node.parentElement;
+      }
+      return false;
+    }
+
     function eligibility(el) {
-      if (isBlockContainerLink(el)) return 'blockContainerLink';
       if (isIncludeSelector(el)) return 'includedBySelector';
       if (isLeafContent(el)) return el.tagName === 'A' ? 'leafContentAnchor' : 'leafContentDiv';
       if (isGridLeaf(el)) return 'gridCellLeaf';
@@ -425,8 +418,8 @@
       seen.add(el);
     }
 
-    // 觀察單一失敗區塊時不跑整頁 selector。子層的 fragment 仍由上面的 walker 負責。
-    // 區塊自己被記錄時，用和整頁相同的資格判斷，不另設長度門檻。
+    // 觀察單一失敗區塊時不跑整頁 selector。記錄的節點只套葉節點資格
+    // （selector、leaf、每一層包住它的 grid cell），不重跑父層的語言偵測。
     if (scoped) {
       const records = root && root.nodeType === 1
         && SK.STATE.sessionFailures && SK.STATE.sessionFailures.get(root);
@@ -439,8 +432,14 @@
     });
     document.querySelectorAll('a').forEach(el => takeEligible(el, ['leafContentAnchor']));
     document.querySelectorAll('div, span').forEach(el => takeEligible(el, ['leafContentDiv']));
-    document.querySelectorAll('table[role="grid"] td *').forEach(el => {
-      takeEligible(el, ['gridCellLeaf']);
+    document.querySelectorAll('table[role="grid"] td').forEach(td => {
+      if (!qualifyingGridCell(td)) return;
+      td.querySelectorAll('*').forEach(el => {
+        if (!isGridLeafOf(el, td)) return;
+        if (stats) stats.gridCellLeaf = (stats.gridCellLeaf || 0) + 1;
+        results.push({ kind: 'element', el });
+        seen.add(el);
+      });
     });
 
     return results;
