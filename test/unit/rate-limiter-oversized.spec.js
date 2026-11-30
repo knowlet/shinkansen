@@ -1,6 +1,17 @@
 import { test, expect } from '@playwright/test';
 import { RateLimiter } from '../../shinkansen/lib/rate-limiter.js';
 
+const realDateNow = Date.now;
+let restoreClock = () => {};
+
+test.afterEach(() => {
+  restoreClock();
+  restoreClock = () => {};
+});
+
+// Matches the limiter's sliding window. Not exported from the module.
+const WINDOW_MS = 60_000;
+
 function setup(tpm = 100, safetyMargin = 0) {
   globalThis.chrome = {
     storage: {
@@ -13,14 +24,24 @@ function setup(tpm = 100, safetyMargin = 0) {
   // Persistence scheduling is unrelated to admission; avoid leaving real timers.
   limiter.scheduleRpdPersist = () => {};
   const waits = [];
+  let now = 1_700_000_000_000;
+  Date.now = () => now;
+  restoreClock = () => {
+    Date.now = realDateNow;
+  };
   limiter.sleep = async ms => {
     waits.push(ms);
     if (waits.length > 2) throw new Error('Unbounded wait detected');
-    // Model expiry without sleeping for a real minute.
-    limiter.requests = [];
-    limiter.tokens = [];
+    now += ms;
   };
-  return { limiter, waits };
+  return {
+    limiter,
+    waits,
+    clock: {
+      now: () => now,
+      set(value) { now = value; },
+    },
+  };
 }
 
 test('oversized request rejects without waiting or consuming budget', async () => {
@@ -40,11 +61,25 @@ test('exact effective cap is admitted', async () => {
 });
 
 test('ordinary token contention still waits for expiry', async () => {
-  const { limiter, waits } = setup();
+  const { limiter, waits, clock } = setup();
   await limiter.acquire(80);
+  const first = limiter.tokens[0];
+  limiter.sleep = async ms => {
+    waits.push(ms);
+    if (waits.length > 2) throw new Error('Unbounded wait detected');
+    const start = clock.now();
+    // At the first entry's expiry timestamp it is still inside the window.
+    clock.set(first.t + WINDOW_MS);
+    expect(limiter.requests).toHaveLength(1);
+    expect(limiter.currentTokenSum()).toBe(first.n);
+    expect(limiter.computeWaitMs(30)).toBeGreaterThan(0);
+    clock.set(start + ms);
+  };
   await limiter.acquire(30);
   expect(waits).toHaveLength(1);
-  expect(waits[0]).toBeGreaterThan(0);
+  expect(waits[0]).toBeGreaterThanOrEqual(WINDOW_MS);
+  expect(limiter.tokens).toEqual([{ t: first.t + waits[0], n: 30 }]);
+  expect(limiter.tokens[0].t).toBeGreaterThan(first.t + WINDOW_MS);
   expect(limiter.currentTokenSum()).toBe(30);
   expect(limiter.rpdCount).toBe(2);
 });
