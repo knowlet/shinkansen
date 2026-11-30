@@ -10,6 +10,7 @@
   let spaObserver = null;
   let spaObserverDebounceTimer = null;
   let spaObserverRescanCount = 0;
+  let spaObserverGeneration = 0;
   let contentGuardInterval = null;
   const GUARD_SWEEP_INTERVAL_MS = 1000;
 
@@ -23,6 +24,12 @@
     }
     SK.cancelRescan();
     stopSpaObserver();
+    // A restore may still be waiting on STICKY_CLEAR with this route's DOM
+    // snapshot. Drop that rollback so a failed clear cannot paint it onto
+    // the next route. The saved sticky slot stays for the new page.
+    if (typeof SK.invalidatePendingStickyRollback === 'function') {
+      SK.invalidatePendingStickyRollback();
+    }
     STATE.originalHTML.clear();
     STATE.translatedHTML.clear();
     STATE.cache.clear();
@@ -160,6 +167,7 @@
     }
     spaObserverRescanCount = 0;
     spaObserverSeenTexts.clear();
+    spaObserverGeneration += 1;
   }
   SK.stopSpaObserver = stopSpaObserver;
   SK.isSpaObserverActive = () => spaObserver != null;
@@ -233,8 +241,9 @@
   }
 
   async function spaObserverRescan() {
+    const generation = spaObserverGeneration;
     spaObserverDebounceTimer = null;
-    if (!STATE.translated) return;
+    if (generation !== spaObserverGeneration || !STATE.translated) return;
     if (spaObserverRescanCount >= SK.SPA_OBSERVER_MAX_RESCANS) {
       SK.sendLog('info', 'spa', 'SPA observer: reached max rescans, stopping NEW translations only', { maxRescans: SK.SPA_OBSERVER_MAX_RESCANS });
       return;
@@ -261,12 +270,15 @@
     SK.sendLog('info', 'spa', `SPA observer rescan #${spaObserverRescanCount}`, { newUnits: newUnits.length });
     SK.showToast('loading', `翻譯新內容… 0 / ${newUnits.length}`, { progress: 0, startTimer: true });
     try {
+      const stillCurrent = () => generation === spaObserverGeneration && STATE.translated;
       const { done, failures } = await SK.translateUnits(newUnits, {
-        onProgress: (d, t) => SK.showToast('loading', `翻譯新內容… ${d} / ${t}`, {
-          progress: d / t,
-        }),
+        beforeInject: stillCurrent,
+        onProgress: (d, t) => {
+          if (!stillCurrent()) return;
+          SK.showToast('loading', `翻譯新內容… ${d} / ${t}`, { progress: d / t });
+        },
       });
-      if (!STATE.translated) return;
+      if (!stillCurrent()) return;
       if (done > 0) {
         SK.sendLog('info', 'spa', `SPA observer rescan #${spaObserverRescanCount} done`, { done, failures: failures.length });
         const failedCount = failures.length;

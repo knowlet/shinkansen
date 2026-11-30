@@ -658,4 +658,103 @@ describe('sticky command failure is shown and reverted', () => {
     expect(logs).not.toContain('page reload, sticky cleared');
     win.close();
   });
+
+  test('SPA observer rescan does not inject after restore stops it', async () => {
+    env = createEnv();
+    const p = addParagraph(env);
+    const ensureInnerText = (el) => {
+      if (el.innerText == null) {
+        Object.defineProperty(el, 'innerText', {
+          configurable: true,
+          get() { return this.textContent; },
+        });
+      }
+    };
+    ensureInnerText(p);
+    const extra = env.document.createElement('p');
+    extra.textContent = 'A newly inserted paragraph that the observer should translate.';
+    ensureInnerText(extra);
+    let phase = 'page';
+    env.window.__SK.collectParagraphs = () => (
+      phase === 'page' ? [{ kind: 'element', el: p }] : [{ kind: 'element', el: extra }]
+    );
+    env.window.__SK.RESCAN_DELAYS_MS = [60_000, 60_000];
+    env.window.__SK.SPA_OBSERVER_DEBOUNCE_MS = 0;
+    let batches = 0;
+    let finishRescan;
+    env.chrome.runtime.sendMessage.mockImplementation((msg) => {
+      if (msg?.type === 'TRANSLATE_BATCH') {
+        batches += 1;
+        if (batches === 1) return Promise.resolve({ ok: true, result: ['第一譯'], usage: {} });
+        return new Promise((resolve) => {
+          finishRescan = () => resolve({ ok: true, result: ['不該注入'], usage: {} });
+        });
+      }
+      return Promise.resolve({ ok: true });
+    });
+    env.chrome.storage.sync.get.mockImplementation(() => Promise.resolve({}));
+
+    await env.window.__SK.translatePage({ slot: 1 });
+    expect(p.textContent).toContain('第一譯');
+    expect(env.window.__SK.isSpaObserverActive()).toBe(true);
+
+    phase = 'spa';
+    env.document.body.appendChild(extra);
+    const pending = await waitForCondition(() => typeof finishRescan === 'function');
+    expect(pending).toBe(true);
+
+    const toasts = watchToasts(env.window);
+    restoreViaDebug(env);
+    const restored = await waitForCondition(() => toasts.some(
+      t => t.kind === 'success' && t.msg === '已還原原文',
+    ));
+    expect(restored).toBe(true);
+    expect(p.textContent).toContain('Hello world');
+
+    finishRescan();
+    await new Promise(r => setImmediate(r));
+    await new Promise(r => setImmediate(r));
+    expect(extra.textContent).not.toContain('不該注入');
+    expect(p.textContent).toContain('Hello world');
+    expect(toasts.some(t => t.kind === 'success' && String(t.msg).includes('已翻譯'))).toBe(false);
+    expect(toasts.some(t => t.kind === 'loading' && String(t.msg).includes('翻譯新內容'))).toBe(false);
+    env.window.__SK.cancelRescan();
+  });
+
+  test('SPA navigation during a pending clear does not restore the old page', async () => {
+    env = createEnv();
+    const p = addParagraph(env);
+    env.shinkansen.testInject(p, '舊路由的譯文');
+    env.shinkansen.setTestState({
+      translated: true, stickyTranslate: true, stickySlot: 2,
+    });
+    let finishClear;
+    env.chrome.runtime.sendMessage.mockImplementation((msg) => {
+      if (msg?.type === 'STICKY_CLEAR') {
+        return new Promise((resolve) => {
+          finishClear = () => resolve({ ok: false, error: 'quota exceeded' });
+        });
+      }
+      return Promise.resolve({ ok: true });
+    });
+    const presetCalls = [];
+    env.window.__SK.handleTranslatePreset = (slot) => { presetCalls.push(slot); };
+    env.window.__SK.SPA_NAV_SETTLE_MS = 0;
+
+    restoreViaDebug(env);
+    const clearPending = await waitForCondition(() => typeof finishClear === 'function');
+    expect(clearPending).toBe(true);
+
+    p.textContent = 'new route content';
+    env.window.history.pushState({}, '', 'https://example.com/next');
+    finishClear();
+    const followed = await waitForCondition(() => presetCalls.length > 0);
+    expect(followed).toBe(true);
+    expect(presetCalls).toEqual([2]);
+    expect(p.textContent).toBe('new route content');
+    expect(env.shinkansen.getState().translated).toBe(false);
+    expect(env.shinkansen.getState()).toMatchObject({
+      stickyTranslate: true, stickySlot: 2,
+    });
+  });
 });

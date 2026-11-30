@@ -684,6 +684,10 @@
   // Bumped when CLEAR succeeds, so a late SET success cannot resurrect it.
   let stickyClearGeneration = 0;
 
+  SK.invalidatePendingStickyRollback = function invalidatePendingStickyRollback() {
+    stickyUiEpoch += 1;
+  };
+
   async function settlePendingRestore() {
     if (!pendingRestore) return null;
     return pendingRestore;
@@ -814,8 +818,8 @@
     STATE.translatedHTML.clear();
     STATE.translated = false;
     STATE.translatedBy = null;  // v1.4.0
-    STATE.stickyTranslate = false;
-    STATE.stickySlot = null;    // v1.4.12
+    // Leave the saved sticky slot in place until CLEAR settles. SPA navigation
+    // during this wait still sees it and translates the new route itself.
     // v1.4.11: 清除跨 tab sticky（只影響當前 tab，不影響樹中其他 tab）
     const cleared = await sendStickyCommand({ type: 'STICKY_CLEAR' });
     if (epoch !== stickyUiEpoch) return { ok: false, stale: true, error: 'superseded' };
@@ -835,6 +839,8 @@
     stickyServicesWanted = false;
     stickyClearGeneration += 1;
     committedSticky = { stickyTranslate: false, stickySlot: null };
+    STATE.stickyTranslate = false;
+    STATE.stickySlot = null;
     browser.runtime.sendMessage({ type: 'CLEAR_BADGE' }).catch(() => {});
     SK.showToast('success', '已還原原文', { progress: 1, autoHideMs: 2000 });
     return { ok: true };
