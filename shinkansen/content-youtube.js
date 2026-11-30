@@ -429,7 +429,7 @@
     YT.translatingWindows.add(windowStartMs);  // v1.2.54: 加入 Set，允許其他視窗並行
 
     // v1.3.5: try-finally 確保 translatingWindows.delete 無論如何都會執行
-    // （涵蓋：正常完成、!YT.active 提前 return、catch 繼續後到達 finally）
+    // （涵蓋：正常完成、!YT.active 提前 return、翻譯失敗 return）
     try {
 
     // v1.2.48: 若此視窗已確實翻過（Set 精確記錄），直接推進不送 API。
@@ -570,6 +570,8 @@
         YT.batchApiMs = _batchApiMs;
       } catch (err) {
         SK.sendLog('error', 'youtube', 'window translation failed', { error: err.message });
+        // 失敗視窗不記 coverage、不加 translatedWindows，之後 seek 回來才會重試。
+        return;
       }
     }
 
