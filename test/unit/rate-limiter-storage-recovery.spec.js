@@ -121,3 +121,45 @@ test('a successful load remains cached for later acquisitions', async () => {
   await limiter.persistRpd();
   expect(store[`rateLimit_rpd_${limiter.rpdDateKey}`]).toBe(6);
 });
+
+test('an older rejected read does not clear the CLEAR_RPD replacement or undercount later acquisitions', async () => {
+  const limiter = createLimiter();
+  const pendingReads = [];
+  readRpd = () => new Promise((resolve, reject) => {
+    pendingReads.push({ resolve, reject });
+  });
+
+  const error = new Error('stale read failed');
+  const firstAcquire = limiter.acquire(10);
+  expect(rpdReads).toBe(1);
+
+  // background.js CLEAR_RPD drops the in-flight load and allows a replacement.
+  limiter.rpdCount = 0;
+  limiter.rpdLoaded = false;
+  limiter.rpdLoadingPromise = null;
+
+  const secondAcquire = limiter.acquire(10);
+  expect(rpdReads).toBe(2);
+  const replacement = limiter.rpdLoadingPromise;
+
+  const rejection = expect(firstAcquire).rejects.toBe(error);
+  pendingReads[0].reject(error);
+  await rejection;
+  expect(limiter.rpdLoaded).toBe(false);
+  expect(limiter.rpdCount).toBe(0);
+  expect(limiter.requests).toEqual([]);
+  const replacementSurvived = limiter.rpdLoadingPromise === replacement;
+
+  const thirdAcquire = limiter.acquire(20);
+  pendingReads[1].resolve(0);
+  await expect(secondAcquire).resolves.toEqual({ rpdExceeded: false });
+  // Resolve a competing third read only if the rejected load cleared the replacement.
+  if (pendingReads[2]) pendingReads[2].resolve(0);
+  await expect(thirdAcquire).resolves.toEqual({ rpdExceeded: false });
+
+  expect(limiter.rpdCount).toBe(2);
+  expect(rpdReads).toBe(2);
+  expect(replacementSurvived).toBe(true);
+  expect(limiter.requests).toHaveLength(2);
+  expect(limiter.currentTokenSum()).toBe(30);
+});
