@@ -647,10 +647,18 @@
     if (!YT.cues) YT.cues = [];
     const existing = YT.cues.find(cue => cue.startMs === startMs && sameCueKeys(cue.keys, keys));
     if (existing) {
-      if (lines) existing.lines = lines;
+      if (lines) {
+        existing.lines = lines;
+        existing.state = 'done';
+      }
       return existing;
     }
-    const cue = { startMs, keys: keys.slice(), lines: lines || null };
+    const cue = {
+      startMs,
+      keys: keys.slice(),
+      lines: lines || null,
+      state: lines ? 'done' : 'pending',
+    };
     YT.cues.push(cue);
     return cue;
   }
@@ -662,9 +670,17 @@
     for (const cue of YT.cues) {
       if (!sameCueKeys(cue.keys, keys)) continue;
       cue.lines = lines;
+      cue.state = 'done';
       matched = true;
     }
     if (!matched) rememberCue(startMs, keys, lines);
+  }
+
+  function settleCueFailure(keys) {
+    for (const cue of SK.YT.cues || []) {
+      if (cue.state === 'done' || !sameCueKeys(cue.keys, keys)) continue;
+      cue.state = 'failed';
+    }
   }
 
   function storeUnitTranslation(session, unit, rawTrans) {
@@ -758,7 +774,10 @@
             const translated = subtitleTranslationText(res.result?.[j]);
             // 有原文卻沒有譯文時不要拿原文充數。那樣會把單位標成完成，
             // 視窗寫進 translatedWindows，seek 回來也不會再送。
-            if (!translated && (still[j].text || '').trim()) continue;
+            if (!translated && (still[j].text || '').trim()) {
+              settleCueFailure(still[j].keys);
+              continue;
+            }
             storeUnitTranslation(session, still[j], translated);
           }
           refreshVisibleCaptions();
@@ -770,6 +789,13 @@
             domSegmentCount: document.querySelectorAll('.ytp-caption-segment').length,
             captionMapSize: YT.captionMap.size,
           });
+        })
+        .catch(err => {
+          if (sessionIsCurrent(session)) {
+            for (const unit of still) settleCueFailure(unit.keys);
+            refreshVisibleCaptions();
+          }
+          throw err;
         })
         .finally(() => releaseUnits(session, still));
     };
@@ -1083,6 +1109,8 @@
       dropCaptionLine(el);
       return adoptCaptionLine(el, raw);
     }
+    // 還沒畫上譯文時，播放器改的空白要留在原文裡，還原才不會把相鄰行黏在一起。
+    if (line.painted == null) line.source = raw;
     return line;
   }
 
@@ -1205,13 +1233,18 @@
     const keys = lines.map(line => (line && line.key) || '');
     const nowMs = (SK.YT.videoEl?.currentTime || 0) * 1000;
     const match = matchActiveCue(keys, nowMs);
-    // 這次出現還沒拿到共用譯文時，不要改畫更早的另一條。
-    const hold = !!(match && (match.partial || !match.cue.lines));
+    const cue = match && match.cue;
+    // 只有還在等的 cue 先停住。多行 cue 只到了前半段時，也不要用另一條譯文補上。
+    // 失敗落地之後改看原文；這一行自己的備援譯文若已在 captionMap，就用那一份。
+    const hold = !!(cue && cue.state !== 'failed' && (cue.state === 'pending' || match.partial));
     spans.forEach((el, index) => {
       const line = lines[index];
       let translated;
-      if (match && !hold) translated = match.cue.lines[index];
-      else if (!hold && line?.key && SK.YT.captionMap.has(line.key)) translated = SK.YT.captionMap.get(line.key);
+      if (!hold && cue && cue.state === 'done') translated = cue.lines[index];
+      else if (
+        !hold && line?.key && SK.YT.captionMap.has(line.key) &&
+        (!cue || cue.keys.length === 1)
+      ) translated = SK.YT.captionMap.get(line.key);
       paintCaptionSpan(el, line, translated);
       if (enqueue && !hold && translated === undefined) queueCaptionMiss(el, line?.key);
     });
@@ -1332,7 +1365,9 @@
   // 同時立刻送出 LOG_USAGE（逐批紀錄，方便查看每段字幕的費用細目）。
 
   function _logWindowUsage(batchTexts, usage) {
-    if (!usage || (usage.inputTokens === 0 && usage.cacheHits === 0)) return;
+    // Google 回應的用量由 background handler 記錄。這裡再送會記到設定裡的 Gemini 模型。
+    if (!usage || usage.engine === 'google') return;
+    if (usage.inputTokens === 0 && usage.cacheHits === 0) return;
     const YT = SK.YT;
     const u = usage;
 
