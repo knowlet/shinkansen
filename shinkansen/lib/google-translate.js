@@ -72,10 +72,10 @@ async function _fetchTranslate(text) {
   // 回應格式：[[[譯文片段, 原文片段, ...], ...], ...]
   // 取 data[0] 的所有陣列元素的第一個欄位串接即完整譯文
   const chunks = (data[0] || []).filter(Array.isArray);
-  // 零個 chunk 不是一段空譯文。''.split(SEP) 會得到 ['']，
-  // 單段 group 的數量檢查會放行，整批就被當成翻完。
-  if (chunks.length === 0) return [];
-  const full = chunks.map(chunk => chunk[0] || '').join('');
+  // 譯文欄必須是有內容的字串。零個 chunk，或 chunk 在但欄位是 null / 空字串，
+  // 都不是一段空譯文。''.split(SEP) 會得到 ['']，單段 group 的數量檢查會放行。
+  const translated = chunks.map(chunk => (typeof chunk[0] === 'string' ? chunk[0] : ''));
+  if (translated.length === 0 || translated.every(part => part.length === 0)) return [];
 
-  return full.split(SEP);
+  return translated.join('').split(SEP);
 }

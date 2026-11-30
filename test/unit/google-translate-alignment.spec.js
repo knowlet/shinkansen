@@ -49,6 +49,14 @@ test('rejects an empty response for a final one-input group', async () => {
   expect(calls).toBe(2);
 });
 
+test('rejects a one-input response whose chunk has no translated text', async () => {
+  globalThis.fetch = async () => ({
+    ok: true,
+    json: async () => [[[null, 'source']]],
+  });
+  await expect(translateGoogleBatch(['source'])).rejects.toThrow(/expected 1, received 0/);
+});
+
 test('preserves correctly aligned responses and character accounting', async () => {
   globalThis.fetch = async () => ({ ok: true, json: async () => [[['第一段'], [SEP], ['第二段']]] });
   await expect(translateGoogleBatch(['first', 'second'])).resolves.toEqual({
