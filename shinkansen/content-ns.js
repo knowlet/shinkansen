@@ -42,11 +42,15 @@ if (window.__shinkansen_loaded) {
     pageTranslation: null,
   };
 
-  // 還原和 SPA 導航結束這一輪。進行中的 rescan 沒有 abort signal，
-  // 送出和寫入都要看這個物件還在不在。
+  // 還原和 SPA 導航結束這一輪，連同它的 controller。
+  // 進行中的請求沒有別的中止點；寫入仍要看這個物件還在不在。
   SK.retirePageTranslation = function retirePageTranslation() {
+    const controller = SK.STATE.abortController;
     SK.STATE.pageTranslation = null;
     SK.STATE.sessionFailures = new WeakMap();
+    SK.STATE.translating = false;
+    SK.STATE.abortController = null;
+    if (controller) controller.abort();
   };
 
   // 觀察和收集用的區塊。fragment 是它的容器，一般段落就是該元素。

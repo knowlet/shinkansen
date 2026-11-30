@@ -341,7 +341,18 @@
     }
 
     // 觀察單一失敗區塊時不跑整頁 selector。那些查詢跟這個區塊無關。
-    if (scoped) return results;
+    // 區塊自己就是一筆失敗（leaf span、獨立連結）時，跟整頁收集一樣把它算進去。
+    // 子層的 fragment 仍由上面的 walker 負責。
+    if (scoped) {
+      if (root && root.nodeType === 1 && !seen.has(root)) {
+        const records = SK.STATE.sessionFailures && SK.STATE.sessionFailures.get(root);
+        if (records && records.has(root)) {
+          results.push({ kind: 'element', el: root });
+          seen.add(root);
+        }
+      }
+      return results;
+    }
 
     // 補抓 selector 指定的特殊元素
     document.querySelectorAll(SK.INCLUDE_BY_SELECTOR).forEach(el => {

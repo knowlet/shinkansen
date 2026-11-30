@@ -16,11 +16,7 @@
   // ─── 重置翻譯狀態 ────────────────────────────────────
 
   function resetForSpaNavigation() {
-    if (STATE.translating && STATE.abortController) {
-      STATE.abortController.abort();
-      STATE.translating = false;
-      STATE.abortController = null;
-    }
+    SK.retirePageTranslation();
     SK.cancelRescan();
     stopSpaObserver();
     STATE.originalHTML.clear();
@@ -28,7 +24,6 @@
     STATE.cache.clear();
     STATE.translated = false;
     STATE.translatedBy = null;
-    SK.retirePageTranslation();
     STATE._glossaryPromise = null;
     browser.runtime.sendMessage({ type: 'CLEAR_BADGE' }).catch(() => {});
     SK.hideToast();

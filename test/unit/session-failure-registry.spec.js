@@ -792,3 +792,138 @@ test('one failed sibling does not collect the whole parent or run document-wide 
     win.close();
   }
 });
+
+test('restore retires the controller of the translation that is still running', async () => {
+  const TEXT = 'Hello from the paragraph the second command retries.';
+  let releaseSecondSettings;
+  const secondSettings = new Promise(resolve => { releaseSecondSettings = resolve; });
+  let settingsCalls = 0;
+  let releaseRetry;
+  const retryHeld = new Promise(resolve => { releaseRetry = resolve; });
+  const requests = [];
+  const win = loadPage(
+    `<!DOCTYPE html><html lang="en"><body><article><p id="item">${TEXT}</p></article></body></html>`,
+  );
+  installBrowser(win, async (msg) => {
+    if (msg?.type !== 'TRANSLATE_BATCH_GOOGLE') return { ok: true };
+    const texts = [...(msg.payload?.texts || [])];
+    requests.push(texts);
+    if (requests.length === 1) {
+      return { ok: false, error: 'Google Translate segment count mismatch: expected 1, received 0' };
+    }
+    if (requests.length === 2) {
+      await retryHeld;
+      return {
+        ok: true,
+        result: ['晚到的譯文'],
+        usage: { engine: 'google', chars: 4, cacheHits: 0 },
+      };
+    }
+    return {
+      ok: true,
+      result: texts.map(text => `譯:${text}`),
+      usage: { engine: 'google', chars: texts.join('').length, cacheHits: 0 },
+    };
+  });
+
+  try {
+    prepareDom(win);
+    win.__SK.RESCAN_DELAYS_MS = [60000, 60000];
+    win.__SK.SPA_OBSERVER_DEBOUNCE_MS = 60000;
+    win.browser.storage.sync.get = async () => {
+      settingsCalls += 1;
+      if (settingsCalls === 2) await secondSettings;
+      return { skipTraditionalChinesePage: true, autoTranslate: false };
+    };
+
+    const first = win.__SK.translatePageGoogle();
+    const second = win.__SK.translatePageGoogle();
+    await expect.poll(() => requests.length).toBe(1);
+    await first;
+    expect(win.__SK.STATE.translated).toBe(true);
+    expect(win.__SK.STATE.translating).toBe(false);
+
+    releaseSecondSettings();
+    await expect.poll(() => requests.length).toBe(2);
+    expect(win.__SK.STATE.translating).toBe(true);
+
+    await win.__SK.translatePageGoogle();
+    expect(win.__SK.STATE.translating).toBe(false);
+    expect(win.__SK.STATE.abortController).toBeNull();
+    expect(win.__SK.STATE.pageTranslation).toBeNull();
+    expect(win.document.getElementById('item').textContent).toBe(TEXT);
+
+    releaseRetry();
+    await second;
+    await flushMicrotasks();
+    expect(win.document.getElementById('item').textContent).toBe(TEXT);
+    expect(win.__SK.STATE.translating).toBe(false);
+
+    const third = win.__SK.translatePageGoogle();
+    await expect.poll(() => requests.length).toBe(3);
+    expect(requests[2]).toEqual([TEXT]);
+    await third;
+    expect(win.document.getElementById('item').textContent).toBe(`譯:${TEXT}`);
+    expect(win.__SK.STATE.translating).toBe(false);
+  } finally {
+    releaseSecondSettings();
+    releaseRetry();
+    win.__SK?.cancelRescan?.();
+    win.__SK?.stopSpaObserver?.();
+    win.close();
+  }
+});
+
+test('a failed leaf span or anchor is sent again after its text changes', async () => {
+  const SPAN = 'This leaf span is long enough to translate.';
+  const EDITED = 'This leaf span was edited and is still long enough.';
+  const LINK = 'This leaf anchor is long enough to translate.';
+  const requests = [];
+  const win = loadPage(
+    `<!DOCTYPE html><html lang="en"><body>
+      <span id="leaf">${SPAN}</span>
+      <a id="link" href="https://example.com/item">${LINK}</a>
+    </body></html>`,
+  );
+  installBrowser(win, async (msg) => {
+    if (msg?.type !== 'TRANSLATE_BATCH_GOOGLE') return { ok: true };
+    const texts = [...(msg.payload?.texts || [])];
+    requests.push(texts);
+    const stillOriginal = texts.some(text => text.includes(LINK) || (text.includes(SPAN) && !text.includes(EDITED)));
+    if (stillOriginal) {
+      return { ok: false, error: 'Google Translate segment count mismatch: expected 1, received 0' };
+    }
+    return {
+      ok: true,
+      result: texts.map(text => `譯:${text}`),
+      usage: { engine: 'google', chars: texts.join('').length, cacheHits: 0 },
+    };
+  });
+
+  try {
+    prepareDom(win);
+    win.__SK.RESCAN_DELAYS_MS = [0, 0];
+    win.__SK.SPA_OBSERVER_DEBOUNCE_MS = 0;
+    const before = win.__SK.collectParagraphs().map(unit => unit.el?.id).sort();
+    expect(before).toEqual(['leaf', 'link']);
+
+    await win.__SK.translatePageGoogle();
+    expect(requests.some(texts => texts.some(text => text.includes(SPAN)))).toBe(true);
+    expect(requests.some(texts => texts.some(text => text.includes(LINK)))).toBe(true);
+    const linkRequests = () => requests.filter(texts => texts.some(text => text.includes(LINK))).length;
+    const beforeEdit = requests.length;
+    const linksBefore = linkRequests();
+    await flushMacrotask();
+    await flushMacrotask();
+    expect(requests).toHaveLength(beforeEdit);
+
+    win.document.getElementById('leaf').textContent = EDITED;
+    await expect.poll(() => requests.some(texts => texts.some(text => text.includes(EDITED)))).toBe(true);
+    expect(linkRequests()).toBe(linksBefore);
+    expect(requests.filter(texts => texts.some(text => text.includes(SPAN) && !text.includes(EDITED)))).toHaveLength(1);
+  } finally {
+    win.__SK?.cancelRescan?.();
+    win.__SK?.stopSpaObserver?.();
+    win.close();
+  }
+});
