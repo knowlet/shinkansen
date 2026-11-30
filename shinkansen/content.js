@@ -193,6 +193,7 @@
   // ─── translateUnits ──────────────────────────────────
 
   SK.translateUnits = async function translateUnits(units, { onProgress, glossary, signal, modelOverride } = {}) {
+    const failureSession = SK.STATE.sessionFailures;
     const total = units.length;
     const serialized = units.map(unit => {
       if (unit.kind === 'fragment') {
@@ -281,7 +282,7 @@
         const elapsed = Date.now() - t0;
         SK.sendLog('error', 'translate', `batch ${batchIdx + 1}/${jobs.length} FAILED`, { elapsed, start: job.start, error: err.message });
         failures.push({ start: job.start, count: job.texts.length, error: err.message });
-        SK.recordSessionFailures(job.units);
+        SK.recordSessionFailures(job.units, job.texts, failureSession);
       }
     });
 
@@ -670,6 +671,7 @@
   // 相比 v1.4.1 的 serializeWithPlaceholders+⟦→【 轉換，本版大幅減少標記數量
   // （通常 2-4 個，而非 10+），Google MT 不再被過多標記搞亂位置。
   SK.translateUnitsGoogle = async function translateUnitsGoogle(units, { onProgress, signal } = {}) {
+    const failureSession = SK.STATE.sessionFailures;
     const total = units.length;
 
     // ── 序列化：只標 <a> 連結與 atomic 元素（footnote sup 等），其餘取純文字 ──
@@ -724,7 +726,7 @@
       } catch (err) {
         SK.sendLog('error', 'translate', `google batch ${batchIdx + 1} FAILED`, { error: err.message });
         failures.push({ start: job.start, count: job.texts.length, error: err.message });
-        SK.recordSessionFailures(job.units);
+        SK.recordSessionFailures(job.units, job.texts, failureSession);
       }
     });
 

@@ -35,8 +35,9 @@ if (window.__shinkansen_loaded) {
     // v1.4.12: 記錄本次翻譯使用的 preset slot（1/2/3），供 SPA 導航續翻 + 跨 tab sticky 用。
     // null = 非 preset 觸發（例如 autoTranslate 白名單、popup 按鈕舊路徑）。
     stickySlot: null,
-    // 這次翻譯裡失敗的段落節點。自動 rescan 跳過它們，避免同一段再送去別的引擎。
-    sessionFailedNodes: new Set(),
+    // 這次翻譯失敗的段落。key 是 DOM 節點（弱引用，卸下的節點可被回收），
+    // value 是該次請求送出的原文。session 一開始就換成新的 WeakMap。
+    sessionFailures: new WeakMap(),
   };
 
   SK.failedUnitNode = function failedUnitNode(unit) {
@@ -44,23 +45,45 @@ if (window.__shinkansen_loaded) {
     return unit.kind === 'fragment' ? (unit.startNode || null) : (unit.el || null);
   };
 
-  SK.recordSessionFailures = function recordSessionFailures(units) {
-    const failed = SK.STATE.sessionFailedNodes;
-    if (!failed) return;
-    for (const unit of units || []) {
-      const node = SK.failedUnitNode(unit);
-      if (node) failed.add(node);
+  // 與 translateUnits / translateUnitsGoogle 送出前的序列化相同，用來比對失敗時的原文。
+  SK.unitRequestText = function unitRequestText(unit) {
+    if (!unit) return '';
+    if (SK.STATE.translatedBy === 'google') {
+      if (unit.kind === 'fragment') return SK.serializeFragmentForGoogleTranslate(unit).text;
+      return SK.serializeForGoogleTranslate(unit.el).text;
+    }
+    if (unit.kind === 'fragment') return SK.serializeFragmentWithPlaceholders(unit).text;
+    const el = unit.el;
+    if (!el) return '';
+    if (!SK.hasPreservableInline(el)) return (el.innerText || '').trim();
+    return SK.serializeWithPlaceholders(el).text;
+  };
+
+  SK.recordSessionFailures = function recordSessionFailures(units, texts, session) {
+    // 結束的 session 晚到的失敗不能寫進現在這張表。
+    if (!session || session !== SK.STATE.sessionFailures) return;
+    const list = units || [];
+    for (let i = 0; i < list.length; i++) {
+      const node = SK.failedUnitNode(list[i]);
+      const text = texts?.[i];
+      if (node && typeof text === 'string') session.set(node, text);
     }
   };
 
   SK.clearSessionFailures = function clearSessionFailures() {
-    SK.STATE.sessionFailedNodes?.clear();
+    SK.STATE.sessionFailures = new WeakMap();
   };
 
   SK.excludeSessionFailures = function excludeSessionFailures(units) {
-    const failed = SK.STATE.sessionFailedNodes;
-    if (!failed || failed.size === 0) return units;
-    return units.filter(unit => !failed.has(SK.failedUnitNode(unit)));
+    const failed = SK.STATE.sessionFailures;
+    if (!failed) return units;
+    return units.filter(unit => {
+      const node = SK.failedUnitNode(unit);
+      if (!node) return true;
+      const recorded = failed.get(node);
+      if (recorded === undefined) return true;
+      return SK.unitRequestText(unit) !== recorded;
+    });
   };
 
   // v1.4.12: content script 在 storage.sync.translatePresets 尚未寫入時的 fallback
