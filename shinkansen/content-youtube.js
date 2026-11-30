@@ -547,6 +547,7 @@
         session.inFlight.set(id, entry);
       }
       entry.count += 1;
+      setCueStates(unit.keys, 'pending');
     }
   }
 
@@ -632,14 +633,41 @@
     return true;
   }
 
+  function cachedCaption(key) {
+    if (!key || !SK.YT.captionMap.has(key)) return undefined;
+    return SK.YT.captionMap.get(key);
+  }
+
   function linesForKeys(keys) {
     const YT = SK.YT;
     const found = (YT.cues || []).find(cue => cue.lines && sameCueKeys(cue.keys, keys));
     if (found) return found.lines.slice();
-    if (keys.length === 1 && YT.captionMap.has(keys[0])) return [YT.captionMap.get(keys[0])];
+    if (keys.length === 1) {
+      const cached = cachedCaption(keys[0]);
+      if (cached !== undefined) return [cached];
+    }
     const grouped = YT.groupDisplays?.get(keys.join('\n'));
     if (grouped?.lines) return grouped.lines.slice();
     return null;
+  }
+
+  // pending / done / failed 只在這裡寫。done 不會被進行中的請求或失敗蓋掉。
+  function setCueState(cue, state, lines) {
+    if (cue.state === 'done' && state !== 'done') return false;
+    const nextLines = state === 'done' ? lines : null;
+    if (cue.state === state && cue.lines === nextLines) return false;
+    cue.state = state;
+    cue.lines = nextLines;
+    return true;
+  }
+
+  function setCueStates(keys, state, lines) {
+    let changed = false;
+    for (const cue of SK.YT.cues || []) {
+      if (!sameCueKeys(cue.keys, keys)) continue;
+      if (setCueState(cue, state, lines)) changed = true;
+    }
+    return changed;
   }
 
   function rememberCue(startMs, keys, lines) {
@@ -647,40 +675,17 @@
     if (!YT.cues) YT.cues = [];
     const existing = YT.cues.find(cue => cue.startMs === startMs && sameCueKeys(cue.keys, keys));
     if (existing) {
-      if (lines) {
-        existing.lines = lines;
-        existing.state = 'done';
-      }
+      if (lines) setCueState(existing, 'done', lines);
       return existing;
     }
-    const cue = {
-      startMs,
-      keys: keys.slice(),
-      lines: lines || null,
-      state: lines ? 'done' : 'pending',
-    };
+    const cue = { startMs, keys: keys.slice(), lines: null };
     YT.cues.push(cue);
+    setCueState(cue, lines ? 'done' : 'pending', lines);
     return cue;
   }
 
   function publishCueLines(keys, lines, startMs) {
-    const YT = SK.YT;
-    if (!YT.cues) YT.cues = [];
-    let matched = false;
-    for (const cue of YT.cues) {
-      if (!sameCueKeys(cue.keys, keys)) continue;
-      cue.lines = lines;
-      cue.state = 'done';
-      matched = true;
-    }
-    if (!matched) rememberCue(startMs, keys, lines);
-  }
-
-  function settleCueFailure(keys) {
-    for (const cue of SK.YT.cues || []) {
-      if (cue.state === 'done' || !sameCueKeys(cue.keys, keys)) continue;
-      cue.state = 'failed';
-    }
+    if (!setCueStates(keys, 'done', lines)) rememberCue(startMs, keys, lines);
   }
 
   function storeUnitTranslation(session, unit, rawTrans) {
@@ -774,10 +779,7 @@
             const translated = subtitleTranslationText(res.result?.[j]);
             // 有原文卻沒有譯文時不要拿原文充數。那樣會把單位標成完成，
             // 視窗寫進 translatedWindows，seek 回來也不會再送。
-            if (!translated && (still[j].text || '').trim()) {
-              settleCueFailure(still[j].keys);
-              continue;
-            }
+            if (!translated && (still[j].text || '').trim()) continue;
             storeUnitTranslation(session, still[j], translated);
           }
           refreshVisibleCaptions();
@@ -789,13 +791,6 @@
             domSegmentCount: document.querySelectorAll('.ytp-caption-segment').length,
             captionMapSize: YT.captionMap.size,
           });
-        })
-        .catch(err => {
-          if (sessionIsCurrent(session)) {
-            for (const unit of still) settleCueFailure(unit.keys);
-            refreshVisibleCaptions();
-          }
-          throw err;
         })
         .finally(() => releaseUnits(session, still));
     };
@@ -844,6 +839,7 @@
     session.translatingWindows.add(windowStartMs);
 
     let windowEndMs = windowStartMs + DEFAULT_YT_CONFIG.windowSizeS * 1000;
+    let windowUnits = null;
     try {
       const config = await getYtConfig();
       if (!sessionIsCurrent(session) || !YT.active) return;
@@ -879,6 +875,7 @@
       _debugUpdate(`翻譯視窗 ${Math.round(windowStartMs/1000)}–${Math.round(windowEndMs/1000)}s（${windowSegs.length} 條）`);
 
       const allUnits = windowSegs.length > 0 ? buildTranslationUnits(windowSegs, preserve) : [];
+      windowUnits = allUnits;
       if (allUnits.length > 0) {
         await dispatchUnits(session, allUnits, windowStartMs);
       }
@@ -930,6 +927,16 @@
         showCaptionFailure(message, windowStartMs, windowEndMs);
       }
     } finally {
+      // 這次沒送完、也沒有別的請求在飛的單位改成失敗，畫面上才不會一直停在 pending。
+      if (windowUnits && sessionIsCurrent(session) && YT.active) {
+        let changed = false;
+        for (const unit of windowUnits) {
+          if (unitComplete(session, unit)) continue;
+          if (identicalInFlight(session, unit) || overlapsDistinctInFlight(session, unit)) continue;
+          if (setCueStates(unit.keys, 'failed')) changed = true;
+        }
+        if (changed) refreshVisibleCaptions();
+      }
       // 只放掉這次 session 的鎖。換片後舊的 finally 不能清掉新影片的同一個視窗。
       session.translatingWindows.delete(windowStartMs);
     }
@@ -1224,6 +1231,19 @@
     if (!session.flushTimer) scheduleOnTheFlyFlush(session);
   }
 
+  // 這一行現在能不能顯示。備援排隊、captionMap 和畫面上共用這一個結果。
+  function visibleTranslation(line, cue, partial, index) {
+    if (cue && (cue.state === 'pending' || (partial && cue.state !== 'failed'))) {
+      return { hold: true };
+    }
+    if (cue && cue.state === 'done') {
+      return { text: cue.lines ? cue.lines[index] : undefined };
+    }
+    const cached = cachedCaption(line && line.key);
+    if (cached !== undefined) return { text: cached };
+    return {};
+  }
+
   // enqueue 只給字幕或播放事件。重畫本身不排隊，空的成功結果就停在這次。
   function renderCaptionWindow(root, enqueue) {
     if (!root || !SK.YT.active) return;
@@ -1234,19 +1254,12 @@
     const nowMs = (SK.YT.videoEl?.currentTime || 0) * 1000;
     const match = matchActiveCue(keys, nowMs);
     const cue = match && match.cue;
-    // 只有還在等的 cue 先停住。多行 cue 只到了前半段時，也不要用另一條譯文補上。
-    // 失敗落地之後改看原文；這一行自己的備援譯文若已在 captionMap，就用那一份。
-    const hold = !!(cue && cue.state !== 'failed' && (cue.state === 'pending' || match.partial));
+    const partial = !!(match && match.partial);
     spans.forEach((el, index) => {
       const line = lines[index];
-      let translated;
-      if (!hold && cue && cue.state === 'done') translated = cue.lines[index];
-      else if (
-        !hold && line?.key && SK.YT.captionMap.has(line.key) &&
-        (!cue || cue.keys.length === 1)
-      ) translated = SK.YT.captionMap.get(line.key);
-      paintCaptionSpan(el, line, translated);
-      if (enqueue && !hold && translated === undefined) queueCaptionMiss(el, line?.key);
+      const shown = visibleTranslation(line, cue, partial, index);
+      paintCaptionSpan(el, line, shown.text);
+      if (enqueue && !shown.hold && shown.text === undefined) queueCaptionMiss(el, line?.key);
     });
   }
 

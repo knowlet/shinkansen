@@ -695,27 +695,27 @@ async function handleTranslateGoogle(payload, sender, cacheSuffix) {
 
     // 3. 寫回快取
     await cache.setBatch(missingTexts, fresh, cacheSuffix);
-
-    // 4. 記錄用量（費用 $0，以字元計）
-    await usageDB.logTranslation({
-      url: sender?.tab?.url || '',
-      title: '',
-      engine: 'google',
-      model: 'google-translate',
-      inputTokens: 0,
-      outputTokens: 0,
-      cachedTokens: 0,
-      billedInputTokens: 0,
-      billedCostUSD: 0,
-      chars: totalChars,
-      segments: missingTexts.length,
-      cacheHits,
-      durationMs: 0,
-      timestamp: Date.now(),
-    });
   }
 
-  // 5. 合併結果
+  // 整批都在快取裡時 chars 是 0，仍記 cacheHits。內容腳本不再寫第二筆。
+  await usageDB.logTranslation({
+    url: sender?.tab?.url || '',
+    title: '',
+    engine: 'google',
+    model: 'google-translate',
+    inputTokens: 0,
+    outputTokens: 0,
+    cachedTokens: 0,
+    billedInputTokens: 0,
+    billedCostUSD: 0,
+    chars: totalChars,
+    segments: missingTexts.length,
+    cacheHits,
+    durationMs: 0,
+    timestamp: Date.now(),
+  });
+
+  // 4. 合併結果
   const result = cached.slice();
   missingIdxs.forEach((idx, k) => { result[idx] = fresh[k]; });
 
