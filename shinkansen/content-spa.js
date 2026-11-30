@@ -267,14 +267,19 @@
         }),
       });
       if (!STATE.translated) return;
-      if (done > 0) {
-        SK.sendLog('info', 'spa', `SPA observer rescan #${spaObserverRescanCount} done`, { done, failures: failures.length });
-        const failedCount = failures.length;
+      const failedCount = failures.length;
+      if (done === 0) {
         if (failedCount > 0) {
-          SK.showToast('error', `新內容翻譯部分失敗:${failedCount} / ${newUnits.length} 段`, { stopTimer: true });
-        } else {
-          SK.showToast('success', `已翻譯 ${done} 段新內容`, { progress: 1, stopTimer: true, autoHideMs: 2000 });
+          SK.sendLog('warn', 'spa', `SPA observer rescan #${spaObserverRescanCount} failed`, { failures: failedCount });
+          SK.showToast('error', `新內容翻譯失敗:${failures[0].error}`, { stopTimer: true });
         }
+        return;
+      }
+      SK.sendLog('info', 'spa', `SPA observer rescan #${spaObserverRescanCount} done`, { done, failures: failedCount });
+      if (failedCount > 0) {
+        SK.showToast('error', `新內容翻譯部分失敗:${failedCount} / ${newUnits.length} 段`, { stopTimer: true });
+      } else {
+        SK.showToast('success', `已翻譯 ${done} 段新內容`, { progress: 1, stopTimer: true, autoHideMs: 2000 });
       }
     } catch (err) {
       SK.sendLog('warn', 'spa', 'SPA observer rescan failed', { error: err.message });
