@@ -2063,6 +2063,87 @@ test('a caption already visible when its batch fails gets one fallback', async (
   }
 });
 
+test('a second failure while a translated cue is showing clears the loading badge', async () => {
+  const calls = [];
+  let betaCount = 0;
+  let holdRetry = null;
+  const dom = domWith(
+    `<div class="ytp-caption-window-container">
+       <div class="caption-window" id="cap">
+         <span class="ytp-caption-segment" id="line">Alpha caption</span>
+       </div>
+     </div>
+     <video></video>`,
+    'loading-badge-cleared',
+  );
+  const win = dom.window;
+  const activeTimers = new Set();
+  const realSetInterval = win.setInterval.bind(win);
+  const realClearInterval = win.clearInterval.bind(win);
+  win.setInterval = (fn, ms, ...args) => {
+    const id = realSetInterval(fn, ms, ...args);
+    activeTimers.add(id);
+    return id;
+  };
+  win.clearInterval = (id) => {
+    activeTimers.delete(id);
+    realClearInterval(id);
+  };
+  const pageBrowser = browserMock(async (msg) => {
+    if (msg?.type !== 'TRANSLATE_SUBTITLE_BATCH') return { ok: true };
+    const texts = [...(msg.payload?.texts || [])];
+    calls.push(texts);
+    if (texts[0] === 'Alpha caption') return { ok: true, result: ['甲'], usage: usage() };
+    betaCount += 1;
+    if (betaCount === 1) return { ok: false, error: 'beta failed' };
+    holdRetry = deferred();
+    const outcome = await holdRetry.promise;
+    if (!outcome.ok) return { ok: false, error: outcome.error || 'beta failed' };
+    return { ok: true, result: outcome.result, usage: usage() };
+  });
+  win.chrome = pageBrowser;
+  win.browser = pageBrowser;
+
+  try {
+    loadYouTube(win);
+    win.__SK.YT.rawSegments = [
+      { startMs: 0, endMs: 2000, text: 'Alpha caption', normText: 'alpha caption', groupId: null },
+      { startMs: 5000, endMs: 7000, text: 'Beta caption', normText: 'beta caption', groupId: null },
+    ];
+    const video = win.document.querySelector('video');
+    video.currentTime = 0;
+    const line = win.document.getElementById('line');
+    await win.__SK.translateYouTubeSubtitles();
+
+    expect(calls).toEqual([['Alpha caption'], ['Beta caption']]);
+    expect(win.__SK.YT.cues.map(cue => cue.state)).toEqual(['done', 'failed']);
+    expect(line.textContent).toBe('甲');
+    expect(win.document.getElementById('__sk-yt-caption-status')).toBeNull();
+    expect(activeTimers.size).toBe(0);
+    expect(win.__SK.YT.translatedWindows.has(0)).toBe(false);
+
+    video.currentTime = 1;
+    video.dispatchEvent(new win.Event('seeked'));
+    await expect.poll(() => calls.length).toBe(3);
+    expect(calls[2]).toEqual(['Beta caption']);
+    expect(win.document.getElementById('__sk-yt-caption-status')?.textContent).toBe('翻譯中…');
+    expect(activeTimers.size).toBe(1);
+
+    holdRetry.resolve({ ok: false, error: 'beta failed' });
+    await drain();
+    expect(line.textContent).toBe('甲');
+    expect(win.__SK.YT.cues.map(cue => cue.state)).toEqual(['done', 'failed']);
+    expect(win.document.getElementById('__sk-yt-caption-status')).toBeNull();
+    expect(activeTimers.size).toBe(0);
+    expect(calls).toHaveLength(3);
+  } finally {
+    if (holdRetry) holdRetry.resolve({ ok: false, error: 'beta failed' });
+    for (const id of activeTimers) realClearInterval(id);
+    win.__SK?.stopYouTubeTranslation?.();
+    win.close();
+  }
+});
+
 test('a failed grouped cue with cached lines does not keep the failure badge', async () => {
   const calls = [];
   const dom = domWith(

@@ -1296,8 +1296,11 @@
       if (renderCaptionWindow(root, !!enqueue)) untranslated = true;
     });
     if (!failure || !windowIsOnScreen(failure.windowStartMs, failure.windowEndMs)) return;
-    // 畫面上的 cue 已經有譯文（含快取）就不蓋失敗徽章。沒有字幕也算還沒翻到。
-    if (document.querySelector('.ytp-caption-segment') && !untranslated) return;
+    // 畫面上的 cue 已經有譯文（含快取）就不蓋失敗徽章，載入中的計時器也收掉。沒有字幕也算還沒翻到。
+    if (document.querySelector('.ytp-caption-segment') && !untranslated) {
+      hideCaptionStatus();
+      return;
+    }
     showCaptionFailure(failure.message, failure.windowStartMs, failure.windowEndMs);
   }
 
