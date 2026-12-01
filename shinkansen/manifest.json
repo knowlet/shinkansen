@@ -1,9 +1,14 @@
 {
   "manifest_version": 3,
-  "name": "Shinkansen",
-  "version": "1.4.22",
-  "description": "快速、流暢的網頁翻譯擴充功能，使用 Google Gemini 將外語網頁翻譯成台灣繁體中文。",
+  "name": "__MSG_extName__",
+  "version": "2.7.13",
+  "description": "__MSG_extDescription__",
   "default_locale": "zh_TW",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "shinkansen@jimmy.zm.su"
+    }
+  },
   "icons": {
     "16": "icons/icon-16.png",
     "32": "icons/icon-32.png",
@@ -12,12 +17,14 @@
   },
   "permissions": [
     "storage",
-    "activeTab"
+    "alarms",
+    "webNavigation"
   ],
   "host_permissions": [
     "<all_urls>",
     "https://generativelanguage.googleapis.com/*",
-    "https://translate.googleapis.com/*"
+    "https://translate.googleapis.com/*",
+    "https://www.instapaper.com/*"
   ],
   "background": {
     "service_worker": "background.js",
@@ -26,7 +33,8 @@
   "content_scripts": [
     {
       "matches": [
-        "https://www.youtube.com/*"
+        "https://www.youtube.com/*",
+        "https://m.youtube.com/*"
       ],
       "js": [
         "content-youtube-main.js"
@@ -39,23 +47,58 @@
         "<all_urls>"
       ],
       "js": [
+        "content-fw-detect-main.js"
+      ],
+      "world": "MAIN",
+      "run_at": "document_start",
+      "all_frames": true
+    },
+    {
+      "matches": [
+        "https://youtube.googleapis.com/*"
+      ],
+      "js": [
+        "content-drive-iframe.js"
+      ],
+      "run_at": "document_start",
+      "all_frames": true
+    },
+    {
+      "matches": [
+        "<all_urls>"
+      ],
+      "js": [
         "content-ns.js",
+        "lib/distribution-cs.js",
+        "lib/i18n-content.js",
+        "lib/shortcut-utils.js",
+        "lib/format-currency.js",
+        "lib/domain-utils.js",
+        "lib/edit-link-repair.js",
+        "lib/readability.js",
         "content-toast.js",
         "content-detect.js",
         "content-serialize.js",
         "content-inject.js",
         "content-spa.js",
         "content-youtube.js",
-        "content.js"
+        "content-drive.js",
+        "content-x.js",
+        "content-touch.js",
+        "content.js",
+        "content-shortcuts.js",
+        "content-hover.js",
+        "content-floating-icon.js"
       ],
       "css": [
         "content.css"
       ],
-      "run_at": "document_idle"
+      "run_at": "document_idle",
+      "all_frames": true
     }
   ],
   "action": {
-    "default_title": "Shinkansen 翻譯",
+    "default_title": "__MSG_actionTitle__",
     "default_popup": "popup/popup.html",
     "default_icon": {
       "16": "icons/icon-16.png",
@@ -67,27 +110,47 @@
     "page": "options/options.html",
     "open_in_tab": true
   },
+  "web_accessible_resources": [
+    {
+      "resources": [
+        "translate-doc/*",
+        "lib/vendor/pdfjs/*",
+        "lib/vendor/pdf-lib/*",
+        "lib/vendor/fonts/*",
+        "icons/icon-48.png",
+        "popup/popup.html"
+      ],
+      "matches": ["<all_urls>"]
+    }
+  ],
   "commands": {
+    "translate-preset-0": {
+      "suggested_key": {
+        "default": "Alt+S",
+        "mac": "Alt+S"
+      },
+      "description": "__MSG_cmdTranslateMain__"
+    },
     "translate-preset-1": {
       "suggested_key": {
         "default": "Alt+A",
         "mac": "Alt+A"
       },
-      "description": "翻譯預設 1（預設 Gemini Flash Lite）"
-    },
-    "translate-preset-2": {
-      "suggested_key": {
-        "default": "Alt+S",
-        "mac": "Alt+S"
-      },
-      "description": "翻譯預設 2（預設 Gemini Flash）"
+      "description": "__MSG_cmdTranslatePreset2__"
     },
     "translate-preset-3": {
       "suggested_key": {
         "default": "Alt+D",
         "mac": "Alt+D"
       },
-      "description": "翻譯預設 3（預設 Google Translate）"
+      "description": "__MSG_cmdTranslatePreset3__"
+    },
+    "send-to-instapaper": {
+      "suggested_key": {
+        "default": "Alt+I",
+        "mac": "Alt+I"
+      },
+      "description": "__MSG_cmdSendInstapaper__"
     }
   }
 }

@@ -1,0 +1,507 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Shinkansen — Store Release Notes</title>
+  <style>
+    :root {
+      --bg: #fdfdfd;
+      --fg: #1a1a1a;
+      --muted: #555;
+      --accent: #0055aa;
+      --border: #e0e0e0;
+      --section-bg: #f7f8fa;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #1a1a1a;
+        --fg: #e8e8e8;
+        --muted: #aaa;
+        --accent: #6ab0ff;
+        --border: #333;
+        --section-bg: #222;
+      }
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--fg);
+      line-height: 1.75;
+      padding: 2rem 1.5rem;
+      max-width: 760px;
+      margin: 0 auto;
+    }
+    h1 {
+      font-size: 1.7rem;
+      margin-bottom: 0.4rem;
+    }
+    .subtitle {
+      color: var(--muted);
+      font-size: 0.92rem;
+      margin-bottom: 2rem;
+    }
+    .lang-switch {
+      font-size: 0.85rem;
+      margin-bottom: 1.5rem;
+    }
+    h2 {
+      font-size: 1.2rem;
+      margin-top: 2.4rem;
+      margin-bottom: 0.4rem;
+      padding-bottom: 0.4rem;
+      border-bottom: 1px solid var(--border);
+    }
+    h2 .release-date {
+      font-size: 0.88rem;
+      color: var(--muted);
+      font-weight: 400;
+      margin-left: 0.6rem;
+    }
+    .release-meta {
+      color: var(--muted);
+      font-size: 0.9rem;
+      margin-bottom: 1rem;
+    }
+    p { margin-bottom: 0.9rem; }
+    ul { margin-bottom: 1.2rem; padding-left: 1.5rem; }
+    li { margin-bottom: 0.7rem; }
+    li strong { color: var(--fg); }
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    code {
+      font-size: 0.9em;
+      background: var(--section-bg);
+      padding: 0.1em 0.35em;
+      border-radius: 3px;
+    }
+    .lead {
+      background: var(--section-bg);
+      border-left: 3px solid var(--accent);
+      padding: 0.8rem 1rem;
+      border-radius: 4px;
+      margin-bottom: 1rem;
+      font-size: 0.95rem;
+    }
+    footer {
+      margin-top: 3rem;
+      padding-top: 1rem;
+      border-top: 1px solid var(--border);
+      color: var(--muted);
+      font-size: 0.85rem;
+    }
+  </style>
+</head>
+<body>
+  <p class="lang-switch"><a href="release-notes.html">繁體中文</a> | <strong>English</strong></p>
+
+  <h1>Store Release Notes</h1>
+  <p class="subtitle">Update summary for users on Chrome Web Store, Firefox Add-ons, the Mac App Store, and the App Store (iOS / iPadOS). Lists only changes that directly affect end users; bug fixes and refactors are omitted unless user-visible. The full version history (every patch and technical detail) lives in the GitHub <a href="https://github.com/jimmysu0309/shinkansen/blob/main/CHANGELOG.md" target="_blank" rel="noopener">CHANGELOG.md</a>.</p>
+
+  <h2>v2.7.7 <span class="release-date">Released 2026-11-23</span></h2>
+  <p class="release-meta">Compared with the previous store version v2.7.1</p>
+
+  <p class="lead">Re-translation and late-loading content are no longer billed twice, and slow models are no longer cut off and billed for nothing; fixes for bilingual mode replacing the original text and translations disappearing after a few seconds; document translation on iPad and iPhone (in landscape).</p>
+
+  <ul>
+    <li><strong>Cheaper re-translation</strong>: with the glossary on, translating again after restoring no longer re-bills the whole page; sections a page loads later are no longer sent for translation twice at the same time; author-name lists, which come back almost entirely as English names, are now served from the cache after the first translation instead of being billed on every re-translation.</li>
+
+    <li><strong>No more paying for nothing on slow models</strong>: the per-batch wait limit for web translation goes from 15 to 45 seconds, with only one retry after a timeout. Slower models used to be cut off on long paragraphs, and the interrupted requests were still billed while the translation never reached the cache.</li>
+
+    <li><strong>Bilingual mode fixes</strong>: paragraphs with emoji images, bold text or line breaks (such as YouTube comments) no longer have their original text replaced by the translation — the translation now appears below the original. When the same block also contains text translated in place (such as the author and time in a comment header), bilingual translations no longer disappear after a few seconds. When only part of a block is this kind of text (such as the first paragraph of a multi-paragraph comment), the translation still replaces the original.</li>
+
+    <li><strong>Find &amp; Replace button in the translation editor</strong>: the document translation editor toolbar has a new button; the find-and-replace bar starts collapsed, and <code>⌘F</code> / <code>Ctrl+F</code> still opens it.</li>
+
+    <li><strong>Document translation on iPad and iPhone</strong> (App Store version): the toolbar icon menu adds "Translate document" with the same features as the desktop version; iPhone requires landscape. Downloads of translated files, glossaries and other files open the system share sheet — choose "Save to Files". On iPad in portrait, the reader automatically fits the screen width.</li>
+  </ul>
+
+  <h2>v2.7.1 <span class="release-date">Released 2026-11-20</span></h2>
+  <p class="release-meta">Compared with the previous store version v2.7.0</p>
+
+  <p class="lead">Math formulas on web pages are kept intact; fixes for a large blank gap and wrong text in expanded YouTube comment replies, translated text turning back into the original when clicked, and more. <strong>If YouTube comments still show odd translations, clear the translation cache once in Settings.</strong></p>
+
+  <ul>
+    <li><strong>Math formulas kept intact</strong>: formulas typeset with MathML, MathJax or KaTeX (chemical formulas included) are no longer split into individual symbols and sent for translation; inline formulas stay untouched inside the translated paragraph, and table cells or standalone blocks that contain only a formula are not translated.</li>
+
+    <li><strong>YouTube comments</strong>: after expanding replies, replies that start with an @mention no longer show a large blank gap above the translation, and the leading @mention link is no longer replaced with unrelated text. YouTube rebuilds that link when the comment scrolls into view, and it used to be mistaken for a new paragraph and translated on its own.</li>
+
+    <li><strong>Clicking text no longer restores the original</strong>: on some sites, clicking translated text or dragging to select it turned it back into the original, so the translation could not be selected; now only clicks on links, buttons and other elements that trigger a page action restore the original.</li>
+
+    <li><strong>YouTube subtitles</strong>: when a video's original audio is already in your target language (for example a Chinese video with Traditional Chinese as the target) but there are no target-language captions, only auto-dubbed ones, translation is skipped and captions are turned off, so no API cost is spent.</li>
+
+    <li><strong>Language detection for Chinese pages</strong>: pages that declare Traditional or Simplified Chinese with a three-part language tag (language-script-region) used to be treated as foreign-language pages, so even very short English links and tags were translated; they are now handled like other Chinese pages.</li>
+  </ul>
+
+  <h2>v2.7.0 <span class="release-date">Released 2026-11-17</span></h2>
+  <p class="release-meta">Compared with the previous store version v2.6.0</p>
+
+  <p class="lead">New subtitle translation for X (Twitter) videos; custom models can use the Responses API format and send custom request headers; PDF layout is substantially improved for tables, tables of contents and pages with images; plus a full review pass covering web page translation, video subtitles, cost display and document translation. <strong>The web page and video subtitle translation caches are cleared once automatically after upgrading</strong> (some fixes change the translated output); no action is needed.</p>
+
+  <ul>
+    <li><strong>Subtitle translation for X (Twitter) videos</strong>: videos on X with auto-generated captions are translated into your target language when played unmuted — the captions are first re-segmented into sentences by AI, and the translation is shown at the bottom of the video, in full screen too. Videos autoplaying muted in the timeline are not translated, so scrolling past them costs nothing. X's CC button doubles as the translated-subtitle toggle, bilingual display follows your display mode, and the engine and model follow your YouTube subtitle settings; the toolbar menu gains an "X video subtitle translation" switch on X pages.</li>
+
+    <li><strong>Custom models: Responses API format and custom request headers</strong>: the custom model settings gain an "API format" dropdown (Chat Completions by default); choose Responses when an endpoint or model only offers the Responses API. The "Advanced" section gains a custom request headers field for endpoints that require extra headers besides the API key. Like the API key, custom headers are stored only on this device: not synced and not written to exported settings files.</li>
+
+    <li><strong>Safer settings import</strong>: if an imported settings file would move the custom model API endpoint to a different domain, the new URL is shown for you to confirm and the stored API key is cleared — so a settings file of unknown origin cannot send your key and page content to an unfamiliar server. The key is kept when only the path changes on the same service.</li>
+
+    <li><strong>Web page translation fixes</strong>: multiple paragraphs inside a table cell, list item or quotation are no longer sent twice (each paragraph is translated once, saving tokens); image captions on some sites are no longer skipped; inline icons no longer blow up to full column width after translation; paragraphs with a drop cap no longer turn entirely into large text; short Japanese sentences are no longer mistaken for Simplified Chinese and merely variant-converted; when the model drops a marker, links, buttons, images and footnote marks no longer disappear or point to the wrong URL.</li>
+
+    <li><strong>More robust floating button and progress toast</strong>: some sites rebuild the whole page after loading and wipe the floating button and progress toast; they now come back automatically after being removed.</li>
+
+    <li><strong>Chinese-variant conversion always replaces in place</strong>: paragraphs converted locally between Simplified and Traditional Chinese now replace the original regardless of display mode, instead of showing both variants; bilingual display is used only for paragraphs that actually need translating.</li>
+
+    <li><strong>YouTube / Google Drive subtitles</strong>: auto-dubbed videos with creator-uploaded subtitles no longer translate from the wrong language — the original language is now determined from auto captions, the original audio track and the video title; translated subtitles are no longer shown while a YouTube ad is playing; subtitles containing "&lt;" or "&amp;" display correctly; Google Drive video subtitles already in the target language are no longer sent for translation, and partially failed batches can be retried.</li>
+
+    <li><strong>PDF translation layout</strong>: table pages are no longer treated as multi-column text and rows no longer merge together; each row of a table of contents stays on its own line; numbered lists are split item by item; inline citation numbers no longer split a paragraph and cause overlap; on pages where text wraps around images, translations and captions no longer cover the image or each other; PDFs containing blank pages no longer fail to produce a translated file; generating the translated PDF is about 40% faster.</li>
+
+    <li><strong>PDF translation content</strong>: translations no longer contain leftover markers such as "⟦*162⟧", and bracketed citation numbers from the source (e.g. [12]) stay in place; link text is no longer wrapped in title marks and no longer loses its clickable link. The document translation cache is cleared once automatically after upgrading; retranslate a document to pick up these fixes.</li>
+
+    <li><strong>Word / EPUB / Markdown translation</strong>: text in a Word paragraph that hosts a text box (often the document title) is now translated, and bilingual output no longer duplicates numbering; images and media inside EPUB paragraphs no longer disappear after translation; Markdown front matter, indented code and link reference definitions are kept as is and not sent for translation; opening an HTML or EPUB file no longer loads images, media or fonts that point to external sites.</li>
+
+    <li><strong>Cost and usage</strong>: cost estimates now account for the Gemini service tier (Flex / Priority); non-Traditional-Chinese interfaces show amounts in US dollars by default, with a currency switch in Settings; the usage log now notes that it only covers this device — when one API key is used on several devices, refer to the Gemini console for the total.</li>
+
+    <li><strong>Settings and interface languages</strong>: when the interface language differs from the browser language, some text no longer stays in the browser language; button labels are no longer truncated in the English, Japanese, Spanish and German interfaces; the Temperature field is disabled and annotated for models that do not support it; out-of-range numeric fields now save and display the same value; "Restore defaults" and settings import are no longer overwritten by an earlier pending auto-save.</li>
+  </ul>
+
+  <h2>v2.6.0 <span class="release-date">Released 2026-10-07</span></h2>
+  <p class="release-meta">Compared with the previous store version v2.5.1</p>
+
+  <p class="lead">New hover translation translates only the paragraph under the cursor, and domain glossaries can be scoped to a site path; iOS touch gestures gain a three-finger option; plus a round of fixes to automatic Chinese-variant conversion, YouTube subtitles, the Settings test button and performance.</p>
+
+  <ul>
+    <li><strong>Hover translation</strong>: hold a modifier key and rest the cursor on a paragraph for about 0.15 s to translate just that paragraph, so you can sample a page without translating all of it. Two new options under "Translation shortcuts" in Settings: the modifier (Off / Shift / Option / Control, off by default) and the hover display mode (bilingual / monolingual, bilingual by default, independent of full-page mode). On iPad the options appear only when a trackpad or mouse is connected.</li>
+
+    <li><strong>Glossary scoped to a site path</strong>: enter <code>example.com/news</code> under "Domain-specific" to apply the glossary only under that path, so different sections or series on one site can each have their own; when both a site-wide and a path rule match, the path rule wins; path-scoped entries are marked "(path scope)" in the Settings list. Existing entries need no changes.</li>
+
+    <li><strong>Three-finger touch gesture on iOS</strong>: the Settings control is now a dropdown (Off / three-finger tap / four-finger tap), four-finger by default.</li>
+
+    <li><strong>Automatic Chinese-variant conversion</strong>: background conversion no longer lights the toolbar icon (the badge now only means a translation you triggered); on a converted page the first press translates the remaining content instead of restoring first; icon-only buttons are no longer treated as paragraphs and broken, and short converted headings keep their spacing.</li>
+
+    <li><strong>YouTube subtitles</strong>: the player's settings menu is no longer closed by subtitle translation while open.</li>
+
+    <li><strong>More reliable Settings "Test" button</strong>: a wrong Base URL, a corporate proxy or a login page returning 200 + HTML is no longer reported as success; result messages now follow the interface language.</li>
+
+    <li><strong>Performance</strong>: hover detection on long pages drops from hundreds of milliseconds to single digits; opening the toolbar menu no longer rescans the page; hover and full-page translation no longer overwrite each other or double-call the API when they overlap.</li>
+  </ul>
+
+  <h2>v2.5.1 <span class="release-date">Released 2026-09-25</span></h2>
+  <p class="release-meta">Compared with the previous store version v2.5.0</p>
+
+  <p class="lead">Two YouTube subtitle fixes: auto-dubbed videos no longer pick the wrong auto-caption language, and clearing the cache no longer skips a subtitle window that was mid-translation.</p>
+
+  <ul>
+    <li><strong>YouTube auto-dubbed videos no longer pick the wrong caption language</strong>: these videos carry one auto-generated caption track per dubbed audio track, in an order that changes on every load, so the extension could grab another language (e.g. an English video switched to Japanese auto captions before translating). It now follows YouTube's original-audio marker to pick the original-language captions, and dubbed captions are no longer treated as native subtitles. Videos without auto-dubbing behave as before.</li>
+
+    <li><strong>Subtitle retranslation after clearing the cache</strong>: if a subtitle window was mid-translation when you pressed "Clear translation cache", it is no longer marked as done, so seeking back retranslates it as expected.</li>
+  </ul>
+
+  <h2>v2.5.0 <span class="release-date">Released 2026-09-15</span></h2>
+  <p class="release-meta">Compared with the previous store version v2.4.0</p>
+
+  <p class="lead">"Translate document" gains Word and subtitle-file translation; PDF limits are raised, a page range can be chosen, and layout is heavily fixed; first-run setup is reworked and Gemini 3.8 Flash is added, alongside three rounds of code-review fixes and performance work. <strong>If upgrading from v2.4.0, clear the translation cache once in Settings</strong> — some fixes change translation output.</p>
+
+  <ul>
+    <li><strong>New: Word (.docx) translation</strong>: translations are written back into the original file, with layout, styles, and images preserved by Word; headers / footers, footnotes, and comments are translated too; monolingual or bilingual output. Encrypted files and files with tracked changes are flagged; .doc / .docm are not supported.</li>
+
+    <li><strong>New: subtitle-file translation (SRT / WebVTT / ASS)</strong>: timing and style tags preserved, bilingual download available; filenames follow the player convention <code>name.zh.srt</code>; new "no trailing period" switch; Big5 / GBK and other encodings detected automatically.</li>
+
+    <li><strong>PDF: higher limits, fixed layout</strong>: 10 MB → 50 MB and 50 → 300 pages, with a selectable page range; 13 layout and rendering issues fixed (orphaned short lines in two-column text, colored backgrounds turning white, misplaced text on rotated pages, overflowing paragraphs, and more); Simplified Chinese / Japanese / Korean output uses matching fonts, downloaded once on first use (10–20 MB).</li>
+
+    <li><strong>Smoother first-run setup</strong>: "Get an API key" goes straight to the key page; iOS onboarding shrinks from 7 steps to 4 and shows live enable status; pasted keys are checked automatically; desktop builds open Settings on first install.</li>
+
+    <li><strong>Gemini models updated</strong>: adds <code>gemini-3.8-flash</code>; 3.7 is retired and migrates automatically; the Alt+A "Flash" shortcut now uses 3.8 Flash, Alt+S stays on Flash Lite.</li>
+
+    <li><strong>Content the page marks as "do not translate" stays untranslated</strong>: names, codes, and snippets that site authors mark with the standard HTML <code>translate="no"</code> are now preserved as-is and never sent to the API; icons drawn with icon fonts (words like <code>star</code> or <code>menu</code> in the HTML) are no longer translated into text, which used to make the icons disappear.</li>
+
+    <li><strong>Glossary and forbidden terms stored locally</strong>: no longer bound by the 8KB synced-storage cap, so hundreds of entries fit; they no longer sync across devices — use export / import to move them. Glossary names no longer get an unwanted "(original)" gloss from the model.</li>
+
+    <li><strong>YouTube / Drive subtitles</strong>: per-line timing for auto captions, translations appear 1 second early; switching videos leaves no stale captions; "Translating…" no longer gets stuck after a failure; custom providers honor the target language.</li>
+
+    <li><strong>Correctness and accounting</strong>: truncated translations are no longer cached; link-bearing paragraphs are no longer mistranslated into Traditional Chinese for English / Simplified targets; changed prompt or temperature no longer hits stale cache; usage is logged per batch, so closing the tab loses nothing.</li>
+
+    <li><strong>Document resume</strong>: cancelled or partly failed chapters only fill in unfinished segments, with no re-billing; closing the page keeps finished work; cost estimates corrected for CJK sources (previously about 2.6× too low).</li>
+
+    <li><strong>Stability and performance</strong>: held shortcuts no longer flicker, quick SPA navigations no longer cancel each other, one bad paragraph no longer aborts its batch, only one Shinkansen copy runs per tab; long-page detection is about 30% faster and the per-page UI string file shrank from 770KB to 55KB.</li>
+
+    <li><strong>Web translation batches doubled</strong>: default 20 paragraphs / 3,500 characters per batch → 40 / 7,000, halving API requests per page and saving about a third of input tokens with no change to first-paint speed; custom settings are untouched.</li>
+
+    <li><strong>Translate after auto Chinese-variant conversion no longer restores</strong>: an English page with a few converted Simplified segments counted as "translated", so the first translate only undid those segments and you had to press twice; it now translates the whole page.</li>
+
+    <li><strong>YouTube auto-caption AI segmentation about half the cost</strong>: fragments are no longer sent with per-word timestamps but in a compact format; previously watched auto-caption videos are translated once more (the cache format changed).</li>
+  </ul>
+
+  <h2>v2.4.0 <span class="release-date">Released 2026-08-20</span></h2>
+  <p class="release-meta">Compared with the previous store version v2.3.2</p>
+
+  <p class="lead">This release turns two of the most useful features on by default — automatic Simplified ↔ Traditional Chinese conversion and iOS four-finger touch translate — adds the latest Gemini 3.7 Flash to the model lineup, and fixes Chinese-variant conversion being skipped on social-media post pages.</p>
+
+  <ul>
+    <li><strong>Auto Chinese-variant conversion on by default</strong>: when your target language is Traditional (or Simplified) Chinese, pages in the opposite variant now convert automatically on load — free, no API calls, works offline. Turn it off in the toolbar icon menu if you prefer; unchecking reverts the current page immediately.</li>
+
+    <li><strong>iOS / iPadOS four-finger touch translate on by default</strong>: on iPhone / iPad, tap the page with four fingers to translate, long-press with four fingers for the secondary preset — ready out of the box. Turn it off in settings if it triggers accidentally.</li>
+
+    <li><strong>Gemini model lineup updated</strong>: adds the latest <code>gemini-3.7-flash</code> (introductory price $0.75 / $3.75 through the end of 2026 — half the price of the previous Flash generation, and smarter); <code>gemini-3.6-flash</code> is retired, and existing settings that used it migrate to 3.7 automatically.</li>
+
+    <li><strong>Chinese-variant conversion fixed on social-media post pages</strong>: opening a post permalink on X (Twitter) and similar sites could skip the automatic conversion because the content loads late — the conversion now waits for the content and catches up automatically.</li>
+
+    <li><strong>iOS availability notice</strong>: the settings page and the toolbar icon menu now include an App Store install link (pointing to your region's store based on the UI language); the menu notice can be dismissed permanently with its × button.</li>
+
+    <li><strong>Floating button long-press menu fix</strong>: after the long-press menu opens, a slight finger tremble no longer dismisses it or drags the button away; the touch drag threshold is also relaxed, making long-press more reliable.</li>
+  </ul>
+
+  <h2>v2.3.2 <span class="release-date">Released 2026-08-19</span></h2>
+  <p class="release-meta">Compared with the previous store version v2.3.0</p>
+
+  <p class="lead">The iOS / iPadOS version is officially on the App Store! Extension name and store listings are also fully localized.</p>
+
+  <ul>
+    <li><strong>iOS / iPadOS version now available</strong>: Safari extension with four-finger touch translate and the floating button, for both iPhone and iPad → <a href="https://apps.apple.com/us/app/id6776958298" target="_blank" rel="noopener">Get it on the App Store</a>.</li>
+
+    <li><strong>Localized extension name and description</strong>: the name and summary shown in the browser's extension manager and the stores now follow your system language (8 languages).</li>
+
+    <li><strong>iOS onboarding fix</strong>: the API key entered during first-run setup now syncs correctly to the extension.</li>
+  </ul>
+
+  <h2>v2.3.0 <span class="release-date">Released 2026-08-06</span></h2>
+  <p class="release-meta">Compared with the previous store version v2.0.9</p>
+
+  <p class="lead">The headline feature in this release is EPUB e-book translation; document translation also gains TXT / Markdown / HTML support, free Simplified ↔ Traditional Chinese page conversion is added, and a large batch of translation-quality and stability fixes lands.</p>
+
+  <ul>
+    <li><strong>New "EPUB e-book translation" (beta)</strong>: the "Translate document" page now accepts .epub files. The design centers on the most painful problem of translating a book — names drifting across chapters. Before translating, Shinkansen scans the whole book chapter by chapter to extract a glossary of people / places / terms, which you can review, edit, and lock so it stays consistent across the entire book; translate one or two chapters first to check quality, then continue; after translating, run the consistency scan to catch drifting names and glossary violations, with automatic replacement and in-place fixes; the EPUB download can be translation-only or a bilingual edition; the glossary can be exported / imported so sequels can reuse the previous book's names; a new "extra translation instructions for this document" field lets you give custom guidance for a single document.</li>
+
+    <li><strong>Document translation supports TXT / Markdown / HTML</strong>: besides PDF and EPUB, you can now upload .txt / .md / .html files — the glossary, consistency scan, preview editing, and cost estimate all carry over — and the output keeps the original format (Markdown in, Markdown out; code blocks pass through untranslated). Glossary import also gains a simple two-column CSV format, so externally curated name lists can be imported directly.</li>
+
+    <li><strong>New: Simplified ↔ Traditional Chinese page conversion (free)</strong>: Simplified-Chinese pages now translate to Traditional Chinese (and vice versa) through direct on-device character and phrase conversion instead of calling the AI — faster, with zero token cost.</li>
+
+    <li><strong>Several YouTube subtitle fixes</strong>: youtube.com/live/ live-stream links now get subtitle translation too; translated subtitles no longer split English words in half; Taiwanese videos are no longer thrown off by YouTube's auto-translated English track; Simplified-Chinese videos are no longer re-translated when your target is Traditional Chinese; bilingual subtitles now follow the display-mode setting; timing and sentence-boundary fixes for AI segmentation of auto-generated subtitles; overall reliability improved.</li>
+
+    <li><strong>Glossary fixes and improvements</strong>: fixed site-specific glossaries never matching when you entered example.com but the page actually lives at www.example.com (or you pasted a full URL) — matching is now tolerant and existing entries need no re-entry; with glossary enforcement on, the "translated name (original)" annotation now appears only once per page.</li>
+
+    <li><strong>Translation editing improvements</strong>: a new floating toolbar (undo / done); pasted content is converted to plain text so external styling no longer leaks in; several editing-state fixes.</li>
+
+    <li><strong>PDF translation quality overhaul</strong>: reworked layout detection plus several rendering fixes — translated text covers tables and multi-column layouts more precisely.</li>
+
+    <li><strong>A large batch of translation-quality and stability fixes</strong>: when the translated paragraph count doesn't match, a sequence-number retry now re-aligns automatically, greatly reducing per-paragraph fallbacks; fixed whole paragraphs being silently dropped when misjudged as "identical to the original"; stronger protection against front-end framework sites (The Verge, etc.) reverting translations on re-render, now fully preserving inline links; detection and injection fixes for paragraphs with interactive footnotes, headings wrapped in inline code, and media-style custom elements disappearing after translation; fixed the shortcut translate / restore toggle; fixed embedded players being translated and billed by mistake; the Gemini model list is refreshed and the underused "API quota management" setting has been removed; plus three full-codebase review rounds closing out 84 correctness and performance fixes.</li>
+  </ul>
+
+  <h2>v2.0.9 <span class="release-date">Released 2026-07-09</span></h2>
+  <p class="release-meta">Compared with the previous store version v2.0.0</p>
+
+  <p class="lead">This release focuses on stability, with a large batch of fixes across page translation, YouTube subtitles, and bilingual mode.</p>
+
+  <ul>
+    <li><strong>Several YouTube subtitle fixes</strong>: when switching videos quickly, in-flight subtitle translations for the previous video no longer bleed into the new one; fixed translations failing to appear for Japanese / Korean source subtitles in single-language mode; on video pages, the floating button's long-press menu gains a new row to toggle subtitle translation for the current video with one tap.</li>
+
+    <li><strong>Bilingual mode fixes</strong>: on pages that use "anti-scraping flips" (e.g. Google Search results), translations are no longer rendered upside down; the translation block no longer steals interactive buttons (such as a "show more" expander) from the original paragraph — the original stays intact.</li>
+
+    <li><strong>The floating button is no longer printed when printing / saving to PDF</strong>: previously, printing a page or saving it as a PDF would paint the floating button into the output; it is now hidden automatically when printing, with on-screen display unaffected.</li>
+
+    <li><strong>Target-language guard</strong>: with the translation target set to a Latin-script language (English, German, etc.), paragraphs that occasionally come back in Chinese now keep the original text instead of showing the wrong language; internal placeholder markers leaking into the visible page are also fixed.</li>
+
+    <li><strong>Other fixes</strong>: when every request on a page fails (e.g. the API key is missing or invalid), the page is no longer incorrectly marked as translated (previously this left a stale toolbar badge and required pressing the shortcut twice to re-translate); Gemini calls now send the API key in a request header instead of the URL (Google's recommended form — more secure; translation behavior and cost are completely unchanged); fixed a layout issue where rows of small avatars or thumbnails on some article pages exploded to full size after translation; hidden (display:none) content is no longer translated (wasting tokens); links inside SVG graphics no longer break full-page translation; fixed the glossary running silently on fresh installs even though it shows "off".</li>
+  </ul>
+
+  <h2>v2.0.0 <span class="release-date">Released 2026-06-23</span></h2>
+  <p class="release-meta">Compared with the previous store version v1.10.42</p>
+
+  <p class="lead">The two headline features in this release are the floating button and Send to Instapaper; Shinkansen for iOS / iPadOS Safari is also coming soon to the App Store.</p>
+
+  <ul>
+    <li><strong>New "floating button"</strong>: a draggable button pinned to the edge of the page — tap to translate the page, long-press to switch translation engine or open the menu; on by default on all platforms, with adjustable button size (small / medium / large) and opacity.</li>
+
+    <li><strong>New "Send to Instapaper"</strong>: after linking your Instapaper account, save the whole translated article to your own Instapaper with one tap from the toolbar menu or a shortcut (it saves the translated version, optionally with an AI summary) to read again later. Unlike the usual read-later flow that stores the URL and lets the server re-fetch the original, Shinkansen uploads the translated content directly.</li>
+
+    <li><strong>Shinkansen for iOS / iPadOS Safari is coming soon to the App Store</strong>: full-page translation on iPhone / iPad is on the way — currently in review, stay tuned. It offers a "four-finger tap" full-page translation gesture; a first-launch onboarding flow lets you enter your Gemini API Key and pick a default translation method (the iOS version does not include PDF document translation).</li>
+
+    <li><strong>Several site-translation and stability fixes</strong>: accumulated fixes for misplaced translations on React / Next.js article sites, crashes on RSS / XML feeds, untranslated forum main posts, and a long article's last paragraph never finishing — plus translation error messages now follow your UI language (8 languages).</li>
+  </ul>
+
+  <h2>v1.10.42 <span class="release-date">Released 2026-06-09</span></h2>
+  <p class="release-meta">Compared with the previous store version v1.10.17</p>
+
+  <p class="lead">This release improves YouTube subtitles, adds custom translation shortcuts, makes translation cancellation restore instantly, and ships several site-translation and settings fixes.</p>
+
+  <ul>
+    <li><strong>New "custom translation shortcuts"</strong>: the shortcut keys for all three translation presets can now be recorded directly on the settings page under "Translation shortcuts" (click the field, then press the combination you want). This works on every platform and specifically solves the lack of a key-remapping entry point on Safari / iPad external keyboards.</li>
+
+    <li><strong>Canceling a translation now restores immediately</strong>: previously, canceling with a shortcut had to wait for the in-flight batch to return before the original text was actually restored (a large batch on a slow model could take several to a dozen seconds); this release restores instantly on key press and lets you re-translate right away, and rapid repeated presses no longer get stuck.</li>
+
+    <li><strong>Several YouTube subtitle improvements</strong>: (1) a new "subtitle size" setting (100%–200%, in the toolbar menu, shown only on YouTube video pages, applied on both desktop and mobile full screen); (2) mobile m.youtube.com now supports subtitle translation; (3) fixed auto-generated subtitles suddenly ballooning in size during pauses in speech; (4) fixed translated subtitles disappearing after entering native full screen on iPhone / iPad (both auto-generated and English subtitles).</li>
+
+    <li><strong>Forum main-post translation fix</strong>: on forums like vBulletin / phpBB where the entire main post is wrapped directly in bold, the whole post was previously left untranslated (while quoted blocks in the same post were translated), causing "some translated, some not" within one post; this is now fixed and the main post translates normally.</li>
+
+    <li><strong>Importing settings no longer drops fields</strong>: when exporting and re-importing settings, fields such as a custom model's thinking level, extra request parameters, and the glossary's dedicated model were previously silently discarded; this release fills them in so settings round-trip completely.</li>
+
+    <li><strong>PDF narrow cells no longer reveal source text</strong>: in very narrow PDF table cells (quantity / unit columns), the white mask was previously sized incorrectly, leaving the source uncovered with the translation overlapping it; this release covers the cell fully.</li>
+
+    <li><strong>Cost accounting aligned with Gemini 3 billing</strong>: Gemini 3 is a reasoning model, and Google bills the "thinking" process as part of output; the usage breakdown now includes thinking tokens and aligns with Gemini 3's generation parameters (Top P / Top K, which are inert on Gemini 3, are no longer sent and have been removed from the settings page). Amounts for the everyday default model (Flash Lite) are unaffected.</li>
+  </ul>
+
+  <h2>v1.10.17 <span class="release-date">Released 2026-06-02</span></h2>
+  <p class="release-meta">Compared with the previous store version v1.10.11</p>
+
+  <p class="lead">This release focuses on X (Twitter) tweet and YouTube video / comment translation stability and quality, and fixes repeated quota usage on re-translation, custom-model timeouts, and incorrect export-filename timestamps.</p>
+
+  <ul>
+    <li><strong>X tweet translation stability fixes</strong>: tweets no longer revert to English after clicking to open them; newly loaded tweets while scrolling are no longer missed, and tweets that scroll out of view and back (virtualized scrolling) are reliably re-translated.</li>
+
+    <li><strong>YouTube video translation quality fix (eliminates "second-hand translation")</strong>: foreign-language videos (e.g. Japanese) were occasionally auto-translated by YouTube into English first and then into Chinese, giving worse quality; this release now reads the original-language subtitles of the currently playing video, and switching between videos no longer picks up data from the previous one.</li>
+
+    <li><strong>YouTube comment and emoji fixes</strong>: comments containing emoji images or timestamp links are no longer skipped entirely; emoji are preserved after translation and no longer disappear or stick to adjacent Chinese text; sporadic missed comments when a large batch loads at once are also fixed.</li>
+
+    <li><strong>Re-translation no longer wastes quota</strong>: paragraphs whose translation equals the source (brand names, personal names, etc.) were previously never cached, so re-translating the same page hit the API every time; this is fixed and they now cache normally.</li>
+
+    <li><strong>Configurable custom-model API timeout</strong>: a new timeout setting under "Custom model → Advanced" (default 15 seconds, adjustable 5–600 seconds) lets you raise the limit for local LLMs (e.g. Ollama) that are slow to load a model on first use, avoiding timeout failures.</li>
+
+    <li><strong>Export filename time fix</strong>: timestamps in exported settings and log filenames used UTC, so Taiwan users saw a time 8 hours earlier than actual; this release uses the local time zone.</li>
+  </ul>
+
+  <h2>v1.10.11 <span class="release-date">Released 2026-05-26</span></h2>
+  <p class="release-meta">Compared with the previous store version v1.10.0</p>
+
+  <p class="lead">This release focuses on X (Twitter) tweet translation quality, Google Translate engine injection fixes, and improved detection coverage for Amazon and other foreign-language shopping sites.</p>
+
+  <ul>
+    <li><strong>Major X tweet translation quality improvements (single &amp; dual mode)</strong>: fixes 11 versions' worth of structural issues — complex tweets containing URLs, @mentions, #hashtags, emoji images, and multi-line paragraphs no longer suffer from missing middle paragraphs, text sticking together, or quoted tweets showing unwanted grey bilingual blocks. Clicking "Show more" to expand truncated tweets now automatically retranslates the expanded content. In dual (bilingual) mode, an entire tweet now produces a single, coherent translation block instead of 5-7 fragmented blocks in reverse order.</li>
+
+    <li><strong>Google Translate engine quality fixes</strong>: three Google MT-specific fixes — (1) review titles on Amazon and similar sites (link structure containing star icons + text) are no longer skipped; (2) CJK translation results no longer stick to adjacent URLs / @mentions (automatic spacing inserted); (3) emoji images no longer duplicated after translation.</li>
+
+    <li><strong>Improved detection coverage for Amazon and foreign-language shopping sites</strong>: (1) product recommendation carousel cards no longer lose ratings, badges, and prices after translation; (2) button text (e.g. "カートに入れる", "参考になった") is now translated; (3) short-text anchors, mixed-content labels, and comparison table buttons on foreign-language pages that were previously blocked by the detection pipeline are now broadly unblocked.</li>
+
+    <li><strong>Three YouTube subtitle fixes</strong>: (1) disabling YouTube translation no longer hides native subtitles (fix #51); (2) invalid API key or exhausted quota now shows an error message in the subtitle area instead of stalling on "Translating..."; (3) the toolbar icon translation badge now appears immediately when translation starts, rather than waiting until translation completes.</li>
+  </ul>
+
+  <h2>v1.10.0 <span class="release-date">Released 2026-05-20</span></h2>
+  <p class="release-meta">Compared with the previous store version v1.9.24</p>
+
+  <p class="lead">This release focuses on structural fixes for X (Twitter) and Instagram comment translation, plus an updated Gemini model lineup and pricing.</p>
+
+  <ul>
+    <li><strong>X / Twitter tweet translation — structural fixes</strong>: tweets containing URLs, @mentions, #hashtags, emoji images, and multi-line paragraphs are now translated in place (single-language overlay) instead of showing a grey-bordered bilingual block below. Specifically: URL anchor inner structure (https:// prefix / main domain / truncation ellipsis) is preserved; @mention and #hashtag clickability is intact; emoji images stay at their original positions in text; original paragraph blank lines (double newlines) are preserved; connectors like "by @username" merge into the translated main text without leaving English remnants.</li>
+
+    <li><strong>Instagram comment translation</strong>: when you open the comment dialog on an Instagram photo post (the modal viewer), comments used to be excluded because they sit inside a "like / reply / more" button group. This release now excludes only the buttons themselves, leaving the comment text translatable. Nested replies that expand from "View replies" — including short ones starting with @mention like "@username ja wirklich!" — are also translated.</li>
+
+    <li><strong>"Translate into" picker in toolbar menu</strong> (since v1.9.16, reminder for users jumping multiple versions): the target language picker has moved from the settings page into the toolbar menu. Click the toolbar icon and pick from 8 languages directly (Traditional Chinese / Simplified Chinese / English / Japanese / Korean / Spanish / French / German). Changes take effect immediately for the next translation. UI language and translation target remain independently configurable.</li>
+
+    <li><strong>YouTube subtitle bug fixes accumulated</strong>: multiple YouTube subtitle improvements since v1.9.25 — batch size tuning to save tokens, subtitle timing correction at faster playback speeds, sentence segmentation stability for auto-generated (ASR) subtitles, "Translating..." overlay disappears immediately when CC button turns off subtitles, and automatic fallback to the original spoken-language track when your YouTube account has "auto-translate to Simplified Chinese" preference set — avoiding double-translation quality loss.</li>
+
+    <li><strong>Gemini model lineup update</strong>: the legacy Gemini 3.1 Pro Preview is retired and replaced with Gemini 3.5 Flash ($1.50 / $9.00 per 1M tokens). Users who previously selected 3.1 Pro will see the dropdown swap to 3.5 Flash after upgrade. Gemini 3.1 Flash Lite pricing updated from $0.10 / $0.30 to $0.25 / $1.50 (per Google's new pricing). Pricing calibration date updated to 2026-05.</li>
+
+    <li><strong>macOS Safari version available for public download</strong>: the macOS Safari <code>.pkg</code> installer (previously only accessible via GitHub Releases manual search) now has a direct download button on the landing page (Developer ID signed + Apple notarized). Double-click the <code>.pkg</code> to install. The App Store version is still in review; we'll announce when it ships.</li>
+  </ul>
+
+  <h2>v1.9.24 <span class="release-date">Released 2026-05-18</span></h2>
+  <p class="release-meta">Compared with the previous store version v1.9.8</p>
+
+  <p class="lead">This release focuses on a major overhaul of YouTube subtitle translation, plus improved support for several categories of pages. It also moves the "Translate into" picker into the toolbar menu.</p>
+
+  <ul>
+    <li><strong>"Translate into" picker moved to the toolbar menu</strong>: switching target language no longer requires opening the settings page — pick it directly from the toolbar icon. The change takes effect immediately for the next translation (existing translation cache is not cleared automatically; to re-translate an old page, open the toolbar menu and use "Clear cache"). UI language and translation target remain independently configurable (e.g. "English UI + translate into Traditional Chinese" still works).</li>
+
+    <li><strong>Major YouTube subtitle overhaul</strong>: if your YouTube account has the "Auto-translate subtitles to Chinese (Simplified)" preference set, Shinkansen now switches back to the original spoken-language track (English, Japanese, French, etc.) on load, so translation quality is no longer degraded by double translation (YouTube translating first, then Shinkansen translating that); subtitle translation quality is improved for 20 non-English spoken languages (Japanese, Korean, French, German, etc.); single subtitle lines are capped to two rows, so a single utterance no longer balloons to four lines and covers the picture; videos with a native Traditional Chinese subtitle track (including videos with multiple subtitle tracks where one of them is Traditional Chinese) skip translation entirely and let YouTube show the native track; seeking on the progress bar is far more stable; the "Translating…" overlay disappears immediately when you press the CC button to hide subtitles.</li>
+
+    <li><strong>Improved support for previously unsupported pages</strong>: (1) pages that use web components to render content (for example, the titles, tables, and footnotes inside Datawrapper interactive charts) are now translated — previously these blocks stayed in the source language; (2) Chinese tech-news sites whose article body interleaves ad cards used to leave roughly half the paragraphs untranslated; this release fixes the structural misjudgment, taking one test article from 7 of 17 paragraphs translated to a full 17 of 17; (3) Goodreads reviews and some blog / comment sections that wrap several lines inside a single paragraph element were previously skipped by detection and are now translated normally; (4) plain-text pages wrapped entirely in a <code>&lt;pre&gt;</code> tag (such as <code>asuswrt-merlin.net/changelog-3006</code>) used to be treated as source code and skipped; this release recognizes them as plain text and translates them.</li>
+
+    <li><strong>Medium / Substack and similar sites: "500 Something went wrong" fix</strong>: previously, enabling auto-translate on these sites would occasionally surface a "Sorry, something went wrong on our side" error page; this release fixes the underlying race. Related fix: Medium comment "more" expand buttons keep their underline styling and remain clickable after translation (previously the button was replaced by the bare text "更多" with no underline and no click handler).</li>
+
+    <li><strong>Gemini 3.1 Flash Lite promoted from preview to stable</strong>: Google released this model out of preview, and this version updates the default model ID from <code>gemini-3.1-flash-lite-preview</code> to <code>gemini-3.1-flash-lite</code> accordingly. Existing user settings are migrated automatically on upgrade — no manual action required.</li>
+
+    <li><strong>Auto-translate site list treats <code>www.</code> prefix interchangeably</strong>: an entry of <code>example.com</code> in the "Auto-translate listed sites" list now also applies to <code>www.example.com</code> (and vice versa); the match is case-insensitive.</li>
+
+    <li><strong>Settings import dropped 13 fields — fixed</strong>: previously, importing a backed-up settings file silently dropped 13 fields — fixed glossary entries, translation target language, UI language, display mode, display currency, translation accent color, toast opacity and position, "skip already-Traditional pages" toggle, "disable update notice" toggle, custom translation presets, YouTube subtitle settings, and others — so settings imports effectively reset most preferences. This release imports those 13 fields as well, with per-field validation that filters out malformed values.</li>
+  </ul>
+
+  <h2>v1.9.8 <span class="release-date">Released 2026-05-12</span></h2>
+  <p class="release-meta">Compared with the previous store version v1.9.0</p>
+
+  <p class="lead">This release focuses on the translation experience on social-media sites (X / Twitter, Threads, Reddit, Mastodon), and corrects previously overstated cost figures and a usage-record mismatch.</p>
+
+  <ul>
+    <li><strong>Major fixes for social-media sites (X, Threads, Reddit, Mastodon)</strong>: these "load-as-you-scroll" sites received a number of fixes — translations no longer have to wait for the user to stop scrolling before appearing (in our test, 5.1 s down to 3.2 s); scrolling a tweet out of view and back no longer re-translates it (no double-charge) and no longer produces a different translation; tweets with line breaks keep their multi-line layout (previously collapsed into one line); when an emoji image splits a tweet body into multiple text blocks, the translation no longer drops the first half; the large image preview on X link cards no longer disappears after translation when the image loads in later; short Simplified-Chinese content (which these sites often tag only as "Chinese" without specifying Traditional or Simplified, or which appears in very short article-card titles) is no longer mistakenly skipped as already-Traditional.</li>
+    <li><strong>Google Translate garbled-output fix on mixed Chinese-English pages</strong>: when using Google Translate on pages mixing Chinese and English (X, Threads, Reddit, etc.), English paragraphs are no longer mistaken for a Simplified-Chinese variant and mangled into garbled output (e.g. "No API billing, no latingle m…" — English fragments mashed with stray Han characters). After upgrading, the extension automatically clears pre-1.9.8 garbled output left behind by Google Translate once; Gemini and custom-model translation memory are untouched, so previously paid translations are preserved.</li>
+    <li><strong>Scroll-based re-translation no longer pops a repeat notification</strong>: on sites that load new content as you scroll, scrolling back to already-translated paragraphs no longer pops the "translated N new segments" notification. This scroll-based catch-up is passive (the user didn't press a button), so popping a notification each time was just noise.</li>
+    <li><strong>Google Translate / custom-model no longer silently switches to Gemini on dynamic sites</strong>: previously, when users picked Google Translate or a custom OpenAI-compatible model to translate sites that load new content as you scroll (X, etc.), the first translation succeeded but newly loaded content quietly switched to Gemini in the background (and failed entirely if no Gemini key was set — felt like "only translates halfway"). This release keeps the user's chosen engine consistent throughout.</li>
+    <li><strong>PDF document translation supports custom OpenAI-compatible services</strong>: selecting a custom-model preset to translate a PDF no longer silently falls back to Gemini — local Ollama, llama.cpp, or services like OpenRouter can now be used for PDF translation. Selecting a Google Translate preset for PDFs now shows a clear inline error pointing the user to Gemini or a custom model (Google Translate itself has no document-translation capability).</li>
+    <li><strong>Google Drive video subtitle translation supports custom OpenAI-compatible services</strong>: previously only Gemini and Google Translate were supported.</li>
+    <li><strong>YouTube "already in Chinese but translated anyway" fix</strong>: some YouTube manual subtitle tracks are tagged only as "Chinese" (without distinguishing Traditional or Simplified). Previously, because the tag didn't match any specific Traditional or Simplified variant, the extension would still send the subtitles for translation even when the text was already Traditional Chinese. This release detects the actual subtitle content: when the target language is Traditional or Simplified Chinese and the subtitles are already in that variant, they are no longer translated again.</li>
+    <li><strong>Cost display correction + customizable repeat-content discount</strong>: usage details and notifications used to hardcode 25% as the share to pay for repeat-content cache hits (a Gemini 2.0-era figure). Starting with Gemini 2.5+, that share dropped to 10%; this release applies the correction, and exposes a repeat-content discount setting for custom models (which varies widely across services, from 2% to 50%). <strong>Impact on existing users: after upgrading, displayed Gemini costs drop to about 0.4×, and displayed custom-model (OpenRouter) costs drop to about 0.2× — this corrects previous over-estimation, not a step backward.</strong></li>
+    <li><strong>Usage records unified to a single source</strong>: the running cost shown by the toolbar icon used to come from one source, while the settings-page usage table came from another — so the two could fall out of sync. "Clear records" in settings only cleared the table, while the toolbar icon kept showing the old total. This release unifies both to the same record. Tokens and cost consumed by glossary extraction are now also included in the usage table (with a "[Glossary]" prefix).</li>
+    <li><strong>"Thinking off" actually works for custom models</strong>: when connecting to services like Fireworks, Together, Groq, or DeepInfra running thinking-capable models (Qwen, DeepSeek, etc.), choosing "Off" for thinking used to be silently ignored — users set "Off" but the model still spent a long time thinking. This release sends the standard parameter; choosing "Off" now actually drops from 56 s to 1.2 s in our test.</li>
+    <li><strong>Custom-model default changed to OpenRouter GPT-5.4 Mini</strong>: new users opening the "Custom model" tab only need to fill in an OpenRouter API key to start using it — the API endpoint, model name, and two pricing fields are pre-filled.</li>
+  </ul>
+
+  <h2>v1.9.0 <span class="release-date">Released 2026-05-09</span></h2>
+  <p class="release-meta">Compared with the previous store version v1.8.55</p>
+
+  <p class="lead">Two main themes: both the translation target and the UI now span 8 languages, and complex page layouts get major bilingual-mode polish.</p>
+
+  <ul>
+    <li><strong>Multi-language translation target</strong>: the translation target expanded from Traditional Chinese to 8 languages (Traditional Chinese, Simplified Chinese, English, Japanese, Korean, Spanish, French, German). Switch in the "Target language" panel of options; all translation modes (web pages, PDF, YouTube subtitles, custom models) share this setting; the default follows your browser locale.</li>
+    <li><strong>Multi-language UI</strong>: toolbar menu, settings page, web translation progress toast, and PDF document translation reader are all available in 8 languages. The UI language can be set independently from the translation target (e.g. "English UI + translate into Traditional Chinese").</li>
+    <li><strong>Correct CJK glyph variants in translations</strong>: when translating into Japanese or Korean, translated text now picks the corresponding locale font stack, avoiding glyph drift on pages locked into Traditional-Chinese fonts (e.g. the Japanese "査" still rendered as the Chinese form).</li>
+    <li><strong>Major bilingual-mode fixes for GitHub / Medium and other complex pages</strong>: bilingual mode received 15+ structural fixes — GitHub code blocks no longer overlay translations, filename cells are no longer mistranslated, table cells now have proper breathing room from the translation block, commit dates no longer trigger LLM hallucination of long stories, Medium pull-quote translations no longer overflow the column, like / comment counts are no longer mistranslated, and more.</li>
+    <li><strong>Custom provider strong segment markers (default on)</strong>: when using a custom OpenAI-compatible provider against locally quantized models (Ollama / llama.cpp running gemma-4 / Qwen quantized), Shinkansen now uses sturdier segment markers so they aren't mistranslated as "N1, N2" leaking into the output. Commercial API users (OpenRouter / DeepSeek / Groq, etc.) can turn this off in the "Custom model" tab to save tokens.</li>
+    <li><strong>Full privacy policy update + English version</strong>: the privacy policy now reflects the 8 target languages, 3 engines (Gemini / Google Translate / OpenAI-compatible), and 5 outbound connections (including FX rate API / GitHub release check), and is now available in English.</li>
+    <li><strong>YouTube subtitles "Chinese flickers back to English" fix</strong>: in some YouTube playback scenarios (quality switch, ad break end, player remount, theatre toggle), YouTube fires phantom navigation events that previously caused Shinkansen to reset subtitle translation state and re-fetch captions (~10 seconds), so users saw the translated subtitle flicker back to English for a while before returning. This release adds a guard: if it's the same video and translation is still active, the reset is skipped — flicker gone.</li>
+    <li><strong>Log system fixes</strong>: the Log tab in settings now loads history from before a service-worker restart, and the "Clear" button actually clears persisted entries (previously, old logs would reappear after each SW restart).</li>
+  </ul>
+
+  <h2>v1.8.55 <span class="release-date">Released 2026-05-05</span></h2>
+  <p class="release-meta">Compared with the previous store version v1.8.38</p>
+
+  <p class="lead">This release focuses on PDF document translation and bilingual experience polish.</p>
+
+  <ul>
+    <li><strong>PDF document translation (beta)</strong>: drop a PDF onto the "Translate Document" tab; Shinkansen parses the layout locally, sends the extracted text for translation, and presents the result in a side-by-side reader for users to read. Can be downloaded as a bilingual PDF. The whole document is processed inside your browser; only the extracted plain text is sent to the translation endpoint you configured.</li>
+    <li><strong>PDF translation editing</strong>: the reader supports per-segment editing of the translation, with basic markdown (bold, italic, links) and built-in find / replace. Saving regenerates the side-by-side preview.</li>
+    <li><strong>Article glossary</strong>: before translation, AI can extract a glossary of names and proper nouns from the article. After review or editing, this glossary is used during translation to keep names consistent throughout the document. The glossary can be imported and exported as JSON.</li>
+    <li><strong>Google Drive video subtitle translation</strong>: the YouTube subtitle translation pipeline extends to videos hosted on Google Drive, with consistent styling and bilingual behavior.</li>
+    <li><strong>YouTube bilingual subtitle visual integration</strong>: in bilingual mode, the original and translated lines now share a single black background, fully solving the previous "two-line English crowds out the translation" and "three black bars stacked" issues.</li>
+    <li><strong>Customizable accent color for bilingual mode</strong>: bilingual mode offers 8 accent colors and automatic dark-mode contrast, improving legibility on dark pages.</li>
+    <li><strong>Translation memory no longer cleared on extension version updates</strong>: the cache survives version bumps so users do not lose data each upgrade. Manual clearing is still available from the toolbar menu or settings page.</li>
+    <li><strong>Display currency switch</strong> (Traditional Chinese UI only): cost statistics in the settings page can switch between USD and TWD with automatic conversion.</li>
+  </ul>
+
+  <h2>v1.8.38 <span class="release-date">Released 2026-05-01</span></h2>
+  <p class="release-meta">Compared with the previous store version v1.8.30</p>
+
+  <p class="lead">This release focuses on UX polish and cross-browser compatibility fixes.</p>
+
+  <ul>
+    <li><strong>Local Ollama / llama.cpp connection guidance</strong>: the custom Provider tab in settings adds an expandable section "Getting 403 connecting to local Ollama / llama.cpp?" with two viable workarounds (configuring <code>OLLAMA_ORIGINS</code>, or using a hosts-file fake domain).</li>
+    <li><strong>Support for browsers without <code>openOptionsPage</code> (e.g. Arc)</strong>: clicking the "Settings" button in the toolbar menu now opens the settings tab correctly on Arc.</li>
+    <li><strong>YouTube no longer keeps translating after CC is turned off</strong>: when the user toggles off the YouTube CC button, Shinkansen pauses subtitle translation immediately and hides any leftover Chinese subtitles, so tokens are not consumed when subtitles are not visible.</li>
+    <li><strong>Bilingual mode contrast on dark backgrounds</strong>: the bilingual wrapper now auto-detects the actual page background luminance and applies a contrast-strengthened color scheme on dark pages, fixing the previous "beige fill clashes with light-gray text" issue. Border radius, padding, and inter-paragraph spacing also tuned.</li>
+    <li><strong>Subscribed-thread title detection on forums</strong>: thread titles in vBulletin-style forums (which add a wrapper and small icon when subscribed) are now correctly detected and translated.</li>
+  </ul>
+
+  <h2>v1.8.30 <span class="release-date">Released 2026-04-30</span></h2>
+  <p class="release-meta">Compared with the previous store version v1.4.22</p>
+
+  <p class="lead">A long stretch separated this release from v1.4.22, with substantial accumulated changes. The user-visible highlights are below.</p>
+
+  <ul>
+    <li><strong>Instant Translation</strong>: see the page start turning into your target language within 1 second of pressing translate, instead of waiting for the entire batch to come back at once (Gemini engine only). The first paragraphs now stream, dropping first-character latency from 2.5–4.4 seconds to 1.0–1.2 seconds.</li>
+    <li><strong>Bilingual side-by-side mode</strong>: a one-click toggle in the toolbar menu. "Overlay" replaces text in place; "Bilingual" keeps the original and appends the translation as a new paragraph. Bilingual mode offers four visual treatments (subtle background tint, left border, wavy underline, none) for the translated paragraphs.</li>
+    <li><strong>Custom AI models</strong>: in addition to Google Gemini and Google Translate, a new "Custom OpenAI-compatible endpoint" tab lets users connect to OpenRouter, Together, DeepSeek, Groq, Fireworks, Anthropic Claude, local Ollama / llama.cpp, and any other OpenAI-compatible service — hundreds of models in total.</li>
+    <li><strong>YouTube auto-caption smart re-segmentation</strong>: YouTube auto-generated captions (videos without manual subtitles, marked CC auto-generated) used to arrive as 1–3 word fragments without punctuation, with translations broken to match. Now AI re-segments the whole batch by sentence boundaries and adds punctuation before translating, so Chinese subtitles read as complete sentences instead of word fragments. Default mode is "hybrid": local heuristic segmentation appears immediately, AI re-segmentation runs in the background and replaces it once ready.</li>
+    <li><strong>Translate opening only (cost saver)</strong>: translate only the first few paragraphs (5–50 range, default 25), dramatically reducing token usage — useful for previewing before deciding whether to read the whole article. After translation, a "Translate remaining paragraphs" button appears in the bottom-right; clicking it finishes the article, reusing previously translated paragraphs from the local cache without re-charging.</li>
+    <li><strong>Blocked-word list</strong>: a user-editable substitution list (25 defaults, e.g. mainland Chinese phrasings to avoid in Taiwan-Mandarin output), explicitly telling the AI to never use the left-column terms.</li>
+    <li><strong>Translation shortcuts and three presets</strong>: three customizable translation presets, each bound to a shortcut (macOS Option+A/S/D, Windows Alt+A/S/D); engine, model, and label per preset are configurable in the "Translation shortcuts" section of settings. Pressing any shortcut while translated restores the page; pressing during translation cancels.</li>
+    <li><strong>Cross-tab translation continuity</strong>: after triggering translation in tab A, opening a link from A in a new tab B (including Cmd / Ctrl-click, <code>target="_blank"</code>, or programmatic <code>window.open</code>) automatically translates B with the same preset. Multi-level: B opening C also continues.</li>
+    <li><strong>Faster translation startup</strong>: long pages (Wikipedia, forums, long Medium articles) now start translating noticeably faster. Across a representative set of long pages, first-character latency dropped by an average of 29% (NPR from 11.7 s to 5.1 s).</li>
+    <li><strong>More intuitive translation order</strong>: on long pages, the first translated text users see is now the article title and first paragraph instead of navigation menus, cookie banners, or tables of contents (paragraphs inside <code>main</code> / <code>article</code> are translated first).</li>
+    <li><strong>Store update notifications</strong>: when Chrome Web Store or Firefox Add-ons auto-updates to a new version, the toolbar menu and a toast show a "Welcome to the new version" message listing the headline features. Patch-level updates are silent and don't pester users.</li>
+    <li><strong>"Translate this page" toolbar button</strong>: clicking the toolbar icon directly triggers translation and can be configured in settings to use a specific preset.</li>
+    <li><strong>Background-tab CPU and battery savings</strong>: when a tab is in the background, Shinkansen pauses content detection and SPA URL polling, reducing power drain on inactive tabs.</li>
+    <li><strong>Reload button on the usage history page</strong>: the usage history tab in settings adds a "Reload" button so users can see the latest entries without closing the settings tab.</li>
+    <li><strong>Multiple YouTube subtitle improvements</strong>: subtitles bypass YouTube's native "word-by-word" rendering for stable full-line display, subtitle styling auto-aligns to the native YouTube caption style, the YouTube subtitle settings tab is reorganized (auto-translate, engine, advanced, window, prompt), and subtitle translation can optionally apply the fixed glossary and blocked-word list (off by default to save tokens).</li>
+  </ul>
+
+  <footer>
+    <p>This page summarizes only the updates between store-released versions. The complete version history (including patches not pushed to stores) lives in the GitHub <a href="https://github.com/jimmysu0309/shinkansen/blob/main/CHANGELOG.md" target="_blank" rel="noopener">CHANGELOG.md</a>. &copy; 2026 Shinkansen.</p>
+  </footer>
+</body>
+</html>

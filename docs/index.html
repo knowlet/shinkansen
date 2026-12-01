@@ -4,36 +4,100 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Shinkansen｜極速、私密、高品質的網頁翻譯體驗</title>
-  <meta name="description" content="使用 Google Gemini 將外語網頁翻譯成台灣繁體中文，原地替換文字，保留頁面原始排版你的瀏覽資料不經過第三方伺服器">
+  <meta name="description" content="快速、私密的網頁、文件與 YouTube 字幕翻譯擴充功能，支援 8 種目標語言與多種 AI 引擎，原地替換文字保留排版，瀏覽資料不經過第三方伺服器">
 
   <!-- Open Graph / Social Preview -->
   <meta property="og:type" content="website">
-  <meta property="og:title" content="Shinkansen — Chrome 網頁翻譯擴充功能">
-  <meta property="og:description" content="使用 Google Gemini 翻譯網頁，保留原始排版，瀏覽資料不經過第三方伺服器">
+  <meta property="og:title" content="Shinkansen — 網頁翻譯擴充功能">
+  <meta property="og:description" content="用 AI 翻譯網頁、文件與 YouTube 字幕，保留原始排版，瀏覽資料不經過第三方伺服器">
   <meta property="og:image" content="https://jimmysu0309.github.io/shinkansen/og-image.png">
   <meta property="og:url" content="https://jimmysu0309.github.io/shinkansen/">
 
   <!-- Twitter Card -->
   <meta name="twitter:card" content="summary_large_image">
-  <meta name="twitter:title" content="Shinkansen — Chrome 網頁翻譯擴充功能">
-  <meta name="twitter:description" content="使用 Google Gemini 翻譯網頁，保留原始排版，瀏覽資料不經過第三方伺服器">
+  <meta name="twitter:title" content="Shinkansen — 網頁翻譯擴充功能">
+  <meta name="twitter:description" content="用 AI 翻譯網頁、文件與 YouTube 字幕，保留原始排版，瀏覽資料不經過第三方伺服器">
   <meta name="twitter:image" content="https://jimmysu0309.github.io/shinkansen/og-image.png">
 
   <link rel="icon" type="image/png" href="icon-128.png">
+  <link rel="alternate" hreflang="zh-TW" href="https://jimmysu0309.github.io/shinkansen/?lang=zh-TW">
+  <link rel="alternate" hreflang="en" href="https://jimmysu0309.github.io/shinkansen/?lang=en">
+  <link rel="alternate" hreflang="x-default" href="https://jimmysu0309.github.io/shinkansen/">
+
+  <!-- Early language detection — runs before render to pick lang and avoid flash -->
+  <script>
+    (function () {
+      var supported = ['zh-TW', 'en'];
+      var fromQuery = null;
+      try {
+        var p = new URLSearchParams(location.search);
+        fromQuery = p.get('lang');
+      } catch (e) {}
+      var saved = null;
+      try { saved = localStorage.getItem('shinkansen_lang'); } catch (e) {}
+      var nav = (navigator.language || 'en').toLowerCase();
+      var auto = nav.indexOf('zh') === 0 ? 'zh-TW' : 'en';
+      var lang = fromQuery || saved || auto;
+      if (supported.indexOf(lang) === -1) lang = 'en';
+      document.documentElement.lang = lang;
+      document.documentElement.setAttribute('data-lang', lang);
+    })();
+  </script>
+
   <style>
     /* Reset & Base */
     *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
     html { scroll-behavior: smooth; }
     body {
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans TC", sans-serif;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Microsoft JhengHei", "Noto Sans TC", sans-serif;
       color: #1a1a1a;
       background: #fff;
       line-height: 1.7;
       -webkit-font-smoothing: antialiased;
     }
 
+    /* Hide elements not matching current language until JS runs */
+    html[data-lang="en"] [data-only="zh-TW"],
+    html[data-lang="zh-TW"] [data-only="en"] { display: none; }
+
     /* Layout */
     .container { max-width: 720px; margin: 0 auto; padding: 0 24px; }
+
+    /* Language switcher */
+    .lang-switcher {
+      position: fixed;
+      top: 16px;
+      right: 16px;
+      display: flex;
+      gap: 0;
+      font-size: 0.78rem;
+      z-index: 100;
+      background: rgba(255,255,255,0.92);
+      backdrop-filter: blur(6px);
+      -webkit-backdrop-filter: blur(6px);
+      border: 1px solid #e5e7eb;
+      border-radius: 8px;
+      overflow: hidden;
+      box-shadow: 0 1px 3px rgba(0,0,0,0.04);
+    }
+    .lang-btn {
+      background: transparent;
+      border: none;
+      color: #555;
+      padding: 6px 12px;
+      cursor: pointer;
+      font: inherit;
+      font-size: 0.78rem;
+      font-weight: 500;
+      line-height: 1;
+      transition: background 0.15s, color 0.15s;
+    }
+    .lang-btn + .lang-btn { border-left: 1px solid #e5e7eb; }
+    .lang-btn:hover { color: #2563eb; }
+    .lang-btn.active {
+      background: #2563eb;
+      color: #fff;
+    }
 
     /* Hero */
     .hero {
@@ -41,9 +105,9 @@
       text-align: center;
     }
     .hero-icon {
-      width: 80px;
-      height: 80px;
-      border-radius: 20px;
+      width: 160px;
+      height: 160px;
+      border-radius: 40px;
       margin-bottom: 24px;
     }
     .hero h1 {
@@ -71,31 +135,36 @@
     .hero .tagline {
       font-size: 1.15rem;
       color: #555;
-      max-width: 520px;
+      max-width: 640px;
       margin: 0 auto 32px;
     }
     .btn-row {
-      display: flex;
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
       gap: 12px;
-      justify-content: center;
-      flex-wrap: wrap;
+      max-width: 720px;
+      margin: 0 auto;
     }
     .btn-download {
-      display: inline-block;
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      align-items: center;
       background: #2563eb;
       color: #fff;
       font-size: 1.05rem;
       font-weight: 600;
-      padding: 14px 24px;
+      padding: 14px 16px;
       border-radius: 10px;
       text-decoration: none;
       transition: background 0.2s;
-      min-width: 280px;
       text-align: center;
       box-sizing: border-box;
+      min-height: 74px;
     }
     .btn-download:hover { background: #1d4ed8; }
     .btn-download.secondary {
+      grid-column: 1 / -1; /* 第五顆單獨一列時橫跨兩欄，不留半邊空格 */
       background: #fff;
       color: #2563eb;
       border: 1.5px solid #2563eb;
@@ -103,10 +172,17 @@
     .btn-download.secondary:hover {
       background: #eff6ff;
     }
+    .btn-download .btn-version {
+      display: block;
+      font-size: 0.78rem;
+      font-weight: 400;
+      opacity: 0.85;
+      margin-top: 3px;
+    }
     @media (max-width: 600px) {
-      .btn-download {
-        width: 100%;
-        min-width: 0;
+      .btn-row {
+        grid-template-columns: 1fr;
+        max-width: none;
       }
     }
     .hero-sub {
@@ -214,7 +290,28 @@
       color: #555;
     }
 
-    /* Privacy Hero — 專案核心動機 */
+    /* Recent updates */
+    .recent-updates {
+      list-style: none;
+      padding: 0;
+      margin: 1rem 0 0;
+      display: grid;
+      gap: 0.6rem;
+      max-width: 760px;
+    }
+    .recent-updates li {
+      padding: 0.85rem 1.1rem;
+      background: #fff8e1;
+      border-left: 3px solid #f5b800;
+      border-radius: 6px;
+      font-size: 0.95rem;
+      color: #2c2a1f;
+    }
+    .recent-updates li strong {
+      color: #1d1d1f;
+    }
+
+    /* Privacy Hero */
     .privacy-hero {
       background: #f0f5fa;
       border-radius: 16px;
@@ -261,101 +358,201 @@
 
     /* Responsive */
     @media (max-width: 600px) {
-      .hero { padding: 56px 0 36px; }
+      .hero { padding: 64px 0 36px; }
       .hero h1 { font-size: 1.8rem; }
       .features { grid-template-columns: 1fr; }
+      .lang-switcher { top: 10px; right: 10px; }
     }
   </style>
 </head>
 <body>
 
+  <!-- Language switcher -->
+  <div class="lang-switcher" role="group" aria-label="Language">
+    <button class="lang-btn" data-lang="zh-TW" type="button">繁中</button>
+    <button class="lang-btn" data-lang="en" type="button">EN</button>
+  </div>
+
   <!-- Hero -->
   <div class="hero">
     <div class="container">
-      <img src="icon-128.png" alt="Shinkansen" class="hero-icon">
-      <h1>Shinkansen<span class="hero-sep">｜</span><span class="hero-subtitle">極速、私密、高品質的網頁翻譯體驗</span></h1>
-      <p class="tagline">你的瀏覽內容不該經過別人的伺服器<br>Shinkansen 由你的電腦直接呼叫 Google Gemini 翻譯，不經過任何第三方</p>
+      <img src="logo-full.svg" alt="Shinkansen" class="hero-icon">
+      <h1>Shinkansen<span class="hero-sep">｜</span><span class="hero-subtitle" data-i18n="hero.subtitle">極速、私密、高品質的網頁翻譯體驗</span></h1>
+      <p class="tagline" data-i18n="hero.tagline">你的瀏覽內容不該經過別人的伺服器<br>Shinkansen 由你的瀏覽器直接呼叫 Google Gemini 翻譯，不經過任何第三方</p>
       <div class="btn-row">
-        <a href="https://chromewebstore.google.com/detail/shinkansen/pnhmlecoofeoofajcjenndnimhbodhlg" class="btn-download">從 Chrome Web Store 安裝</a>
-        <a href="https://github.com/jimmysu0309/shinkansen/releases/latest/download/shinkansen.zip" class="btn-download secondary">GitHub 下載 beta 版手動安裝</a>
+        <a href="https://chromewebstore.google.com/detail/shinkansen/pnhmlecoofeoofajcjenndnimhbodhlg" class="btn-download">
+          <span data-i18n="btn.cws.text">從 Chrome Web Store 安裝</span>
+          <span class="btn-version">v<!-- cws-version-start -->2.7.7<!-- cws-version-end --> · <span data-i18n="btn.cws.status">已上架</span></span>
+        </a>
+        <a href="https://addons.mozilla.org/firefox/addon/shinkansen/" class="btn-download">
+          <span data-i18n="btn.amo.text">從 Firefox Add-ons 安裝</span>
+          <span class="btn-version">v<!-- amo-version-start -->2.7.7<!-- amo-version-end --> · <span data-i18n="btn.amo.status">已上架</span></span>
+        </a>
+        <a href="https://apps.apple.com/tw/app/shinkansen-translator/id6768586680" class="btn-download">
+          <span data-i18n="btn.mas.text">從 Mac App Store 安裝</span>
+          <span class="btn-version">v<!-- mas-version-start -->2.7.7<!-- mas-version-end --> · <span data-i18n="btn.mas.status">已上架</span></span>
+        </a>
+        <a href="https://apps.apple.com/tw/app/shinkansen-web-translator/id6776958298" class="btn-download">
+          <span data-i18n="btn.ios.text">從 App Store 安裝（iOS / iPadOS）</span>
+          <span class="btn-version">v<!-- ios-version-start -->2.7.7<!-- ios-version-end --> · <span data-i18n="btn.ios.status">已上架</span></span>
+        </a>
+        <a href="https://github.com/jimmysu0309/shinkansen/releases" class="btn-download secondary">
+          <span data-i18n="btn.github.text">GitHub 下載 beta 版手動安裝</span>
+          <span class="btn-version">v2.7.13 · beta</span>
+        </a>
       </div>
-      <p class="hero-sub">v1.4.22 · 開放原始碼 · <a href="https://github.com/jimmysu0309/shinkansen#readme">使用說明</a> · <a href="https://github.com/jimmysu0309/shinkansen">GitHub</a></p>
+      <p class="hero-sub" data-i18n="hero.sub">開放原始碼 · <a href="https://github.com/jimmysu0309/shinkansen#readme">使用說明</a> · <a href="release-notes.html">更新紀錄</a> · <a href="https://github.com/jimmysu0309/shinkansen">GitHub</a></p>
     </div>
   </div>
 
-  <!-- Privacy — 專案核心動機，放在最顯眼的位置 -->
+  <!-- Recent updates -->
+  <section>
+    <div class="container">
+      <h2 data-i18n="recent.heading">近期重大更新</h2>
+      <ul class="recent-updates">
+        <li data-i18n="recent.cheaper"><strong>重翻更省錢</strong>，還原後再翻、網頁晚載入的內容、作者列人名清單不再重複計費；慢模型單批等待放寬到 45 秒，不再中斷後白付費</li>
+        <li data-i18n="recent.math"><strong>數學公式完整保留</strong>，網頁上以 MathML、MathJax、KaTeX 排版的公式（含化學式）不送翻譯，段落內的行內公式原樣留在譯文中</li>
+        <li data-i18n="recent.xSubtitle"><strong>X（Twitter）影片字幕翻譯</strong>，帶自動產生字幕的影片開聲音播放時自動翻成目標語言，樣式與位置同 X 原生字幕</li>
+        <li data-i18n="recent.pdf"><strong>PDF 翻譯版面與穩定性改善</strong>，表格、目錄與圖文頁的版面大幅修正；檔案上限 50 MB / 300 頁，可指定翻譯頁數範圍</li>
+        <li data-i18n="recent.hover"><strong>懸停翻譯</strong>，按住修飾鍵、游標停在段落上即只翻譯那一段，譯文原地注入；設定頁「翻譯快速鍵」區塊可選修飾鍵與雙語 / 單語顯示，預設關閉</li>
+        <li data-i18n="recent.ios"><strong>iOS / iPadOS 版</strong>正式登陸 <a href="https://apps.apple.com/tw/app/shinkansen-web-translator/id6776958298">App Store</a>，Safari 擴充功能搭配多指觸控翻譯與懸浮按鈕，開箱即用；iPad 與 iPhone 橫向也能翻譯文件</li>
+      </ul>
+    </div>
+  </section>
+
+  <!-- Privacy -->
   <div class="container">
     <div class="privacy-hero">
-      <h2>為什麼做 Shinkansen？</h2>
-      <p>既有的沈浸式網頁翻譯工具會把你瀏覽的每一頁內容傳到第三方伺服器——無論你讀了什麼文章、看了什麼信件，全部都可能被看光</p>
-      <p>Shinkansen 的出發點就是保護您的隱私：</p>
+      <h2 data-i18n="privacy.heading">為什麼做 Shinkansen？</h2>
+      <p data-i18n="privacy.intro1">既有的沈浸式網頁翻譯工具會把你瀏覽的每一頁內容傳到第三方伺服器——無論你讀了什麼文章、看了什麼信件，全部都可能被看光</p>
+      <p data-i18n="privacy.intro2">Shinkansen 的出發點就是保護你的隱私：</p>
       <div class="privacy-points">
-        <div class="privacy-point">
-          <strong>資料不外傳</strong>：翻譯請求直連 Google Gemini，不經過任何第三方伺服器
+        <div class="privacy-point" data-i18n="privacy.point1">
+          <strong>資料不外傳</strong>：翻譯請求直連 Google Gemini（選 Google Translate 或自訂模型時則直連你選的服務端點），不經過任何第三方伺服器
         </div>
-        <div class="privacy-point">
-          <strong>設定留在本地</strong>：所有資料只存在你自己的電腦上
+        <div class="privacy-point" data-i18n="privacy.point2">
+          <strong>設定留在本地</strong>：設定與快取只留在你的瀏覽器（設定可隨瀏覽器帳號同步），不會送到 Shinkansen 的伺服器——因為根本沒有伺服器
         </div>
-        <div class="privacy-point">
+        <div class="privacy-point" data-i18n="privacy.point3">
           <strong>原始碼完全公開</strong>：任何人都可以檢視程式碼，確認沒有後門
         </div>
       </div>
     </div>
   </div>
 
-  <!-- Before / After comparison -->
+  <!-- Before / After -->
   <div class="comparison">
     <div class="container">
       <div class="compare-grid">
         <div class="compare-item">
-          <p class="compare-label">翻譯前</p>
-          <img src="screenshot-before.png" alt="翻譯前 — Wikipedia 英文原文">
+          <p class="compare-label" data-i18n="compare.before">翻譯前</p>
+          <img src="screenshot-before.png" alt="翻譯前 — Wikipedia 英文原文" data-i18n-alt="compare.before.alt">
         </div>
         <div class="compare-item">
-          <p class="compare-label">翻譯後</p>
-          <img src="screenshot-after.png" alt="翻譯後 — Shinkansen 將內容翻譯成繁體中文，排版完整保留">
+          <p class="compare-label" data-i18n="compare.after">翻譯後</p>
+          <img src="screenshot-after.png" alt="翻譯後 — Shinkansen 將內容翻譯成繁體中文，排版完整保留" data-i18n-alt="compare.after.alt">
         </div>
       </div>
-      <p class="compare-caption">排版、連結、圖片全部保留，看起來就像原生中文頁面</p>
+      <p class="compare-caption" data-i18n="compare.caption">排版、連結、圖片全部保留，看起來就像原生中文頁面</p>
     </div>
   </div>
 
   <!-- Features -->
   <section>
     <div class="container">
-      <h2>功能特色</h2>
+      <h2 data-i18n="features.heading">功能特色</h2>
       <div class="features">
         <div class="feature">
-          <h3>保留網頁排版</h3>
-          <p>原地替換文字，字型、字級、顏色、連結全部保留，看起來就像原生中文頁面</p>
+          <h3 data-i18n="feature.fast.title">極速秒翻</h3>
+          <p data-i18n="feature.fast.body">按下翻譯 1 秒看到頁面開始出現譯文，不用等整批 API 回完再一次塞回頁面（限 Gemini）</p>
         </div>
         <div class="feature">
-          <h3>YouTube 字幕翻譯</h3>
-          <p>看 YouTube 影片時，英文字幕自動翻譯為中文</p>
+          <h3 data-i18n="feature.layout.title">保留網頁排版</h3>
+          <p data-i18n="feature.layout.body">原地替換文字，字型、字級、顏色、連結全部保留，看起來就像原生頁面</p>
         </div>
         <div class="feature">
-          <h3>跨頁自動延續翻譯</h3>
-          <p>翻譯過的頁面點連結開新分頁、按返回鍵回上一頁都自動翻譯，不用每頁再按一次</p>
+          <h3 data-i18n="feature.hover.title">懸停翻譯</h3>
+          <p data-i18n="feature.hover.body">按住修飾鍵（Shift / Option（Alt）/ Control 任選）、游標停在段落上就只翻那一段，譯文原地顯示；想先自己讀、只看部分內容時不用翻整頁。預設關閉，設定頁一鍵開啟</p>
         </div>
         <div class="feature">
-          <h3>雙翻譯引擎</h3>
-          <p>Gemini + Google Translate 並存，重要內容用 Gemini，隨手瀏覽用 Google Translate 省費用<br>三組可自訂快速鍵（<code>Alt+A</code> / <code>Alt+S</code> / <code>Alt+D</code>），一鍵切換翻譯引擎</p>
+          <h3 data-i18n="feature.dual.title">雙語對照</h3>
+          <p data-i18n="feature.dual.body">原文與譯文並列顯示，一眼對照學語言或核對譯文；單語覆蓋與雙語對照可隨時切換</p>
         </div>
         <div class="feature">
-          <h3>固定術語表</h3>
-          <p>自訂翻譯對照表，確保專有名詞一律使用你指定的譯名</p>
+          <h3 data-i18n="feature.multilang.title">多語翻譯 + 多語介面</h3>
+          <p data-i18n="feature.multilang.body">翻譯目標支援繁體中文 / 簡體中文 / 英文 / 日文 / 韓文 / 西班牙文 / 法文 / 德文，介面語言也跟著切換</p>
         </div>
         <div class="feature">
-          <h3>翻譯快取</h3>
-          <p>翻過的段落自動快取，同一頁再開不花錢</p>
+          <h3 data-i18n="feature.docs.title">文件翻譯</h3>
+          <p data-i18n="feature.docs.body">PDF / EPUB / Word / TXT / Markdown / HTML / 字幕檔整份翻譯，全部在瀏覽器本機解析；PDF 保留原版面、Word 譯文寫回原檔、EPUB 與字幕可輸出雙語版</p>
         </div>
         <div class="feature">
-          <h3>費用透明</h3>
-          <p>每次翻譯即時顯示花費多少錢，設定頁可回查過去每一筆翻譯紀錄的 token 用量與費用，支援圖表與 CSV 匯出</p>
+          <h3 data-i18n="feature.gdocs.title">Google Docs 翻譯</h3>
+          <p data-i18n="feature.gdocs.body">在 Google 文件按翻譯，自動在新分頁開啟可翻譯的閱讀版並翻譯整份；編輯畫面以 Canvas 繪製、一般翻譯工具讀不到的文件也能翻</p>
         </div>
         <div class="feature">
-          <h3>漸進式翻譯</h3>
-          <p>分批翻譯、逐段注入，頁面逐步變成中文，進度一目瞭然</p>
+          <h3 data-i18n="feature.youtube.title">YouTube 字幕翻譯</h3>
+          <p data-i18n="feature.youtube.body">看影片時字幕即時翻譯成你的目標語言，樣式跟原生字幕一致；自動產生的字幕先經 AI 依語意重新分句，從破碎的詞變完整句子。可選雙語對照、可放大字幕，直播連結、Google Drive 與 X（Twitter）影片也適用</p>
+        </div>
+        <div class="feature">
+          <h3 data-i18n="feature.spa.title">跨頁自動延續翻譯</h3>
+          <p data-i18n="feature.spa.body">翻譯過的頁面點連結開新分頁、按返回鍵、或在同一頁內站內導航都自動接著翻；往下捲動才載入的新內容也會補翻，不用每頁再按一次</p>
+        </div>
+        <div class="feature">
+          <h3 data-i18n="feature.autosites.title">自動翻譯指定網站</h3>
+          <p data-i18n="feature.autosites.body">把常看的網域加進清單，之後開啟該網站就自動翻譯，不用每次按快速鍵；支援萬用字元，通知會標示「自動翻譯」讓你知道是清單觸發</p>
+        </div>
+        <div class="feature">
+          <h3 data-i18n="feature.floating.title">懸浮按鈕</h3>
+          <p data-i18n="feature.floating.body">頁面邊緣的懸浮按鈕點一下翻譯、長按切換引擎或叫出選單，位置、大小、透明度可調</p>
+        </div>
+        <div class="feature">
+          <h3 data-i18n="feature.edit.title">編輯譯文</h3>
+          <p data-i18n="feature.edit.body">翻譯完成後直接在頁面上修改譯文，翻得不理想的地方手動改掉；要列印、存 PDF 或讓閱讀器擷取前先修好</p>
+        </div>
+        <div class="feature">
+          <h3 data-i18n="feature.instapaper.title">送到 Instapaper</h3>
+          <p data-i18n="feature.instapaper.body">把翻譯後的整篇文章一鍵存進 Instapaper，附翻譯目標語言的文章摘要，日後可以重讀</p>
+        </div>
+        <div class="feature">
+          <h3 data-i18n="feature.glossary.title">固定術語表</h3>
+          <p data-i18n="feature.glossary.body">自訂翻譯對照表，專有名詞一律用你指定的譯名。分全域與網域兩層，網域規則覆蓋全域；網域後面加路徑（如 <code>example.com/news</code>）可限定到該站的某個專欄或作品</p>
+        </div>
+        <div class="feature">
+          <h3 data-i18n="feature.termconsist.title">全文術語一致化</h3>
+          <p data-i18n="feature.termconsist.body">翻譯前先掃全文擷取人名與專有名詞對照表，同一個名字從頭到尾翻法一致，長篇報導、小說、人名多的文章最有感。預設關閉，設定頁開啟</p>
+        </div>
+        <div class="feature">
+          <h3 data-i18n="feature.blocklist.title">禁用詞清單</h3>
+          <p data-i18n="feature.blocklist.body">可編輯的禁用詞清單（目標為繁體中文時預設 26 條，例如視頻 / 軟件 / 數據），可只填禁用詞、或一併指定替換詞，明確要求 LLM 不要使用</p>
+        </div>
+        <div class="feature">
+          <h3 data-i18n="feature.preview.title">只翻文章開頭</h3>
+          <p data-i18n="feature.preview.body">先翻前幾段預覽再決定是否讀完整篇，大幅節省 token</p>
+        </div>
+        <div class="feature">
+          <h3 data-i18n="feature.cache.title">翻譯快取</h3>
+          <p data-i18n="feature.cache.body">翻過的段落自動快取，同一頁再開不花錢</p>
+        </div>
+        <div class="feature">
+          <h3 data-i18n="feature.cost.title">費用透明</h3>
+          <p data-i18n="feature.cost.body">每次翻譯即時顯示花費多少錢，設定頁可回查過去每一筆翻譯紀錄的 token 用量與費用，支援圖表與 CSV 匯出</p>
+        </div>
+        <div class="feature">
+          <h3 data-i18n="feature.engines.title">三翻譯引擎</h3>
+          <p data-i18n="feature.engines.body">Gemini + Google Translate + <strong>自訂模型</strong>（OpenAI 相容端點，API 格式可選 Chat Completions 或 Responses，可接 OpenRouter / Together / Ollama 本機等百種模型）並存，依場景自由切換</p>
+        </div>
+        <div class="feature">
+          <h3 data-i18n="feature.zhconvert.title">簡繁互轉完全免費</h3>
+          <p data-i18n="feature.zhconvert.body">內建 OpenCC 字典本地轉換——<strong>不需 API Key、不打 API、離線可用</strong>，詞組級涵蓋台灣慣用詞（軟件→軟體、視頻→影片）。自動互轉預設開啟，目標是繁體時簡體網頁載入即轉繁體，目標是簡體時反向轉換</p>
+        </div>
+        <div class="feature">
+          <h3 data-i18n="feature.shortcuts.title">自訂快速鍵</h3>
+          <p data-i18n="feature.shortcuts.body">三組可自訂快速鍵（<code>Alt+A</code> / <code>Alt+S</code> / <code>Alt+D</code>），一鍵切換翻譯引擎與模型</p>
+        </div>
+        <div class="feature">
+          <h3 data-i18n="feature.notranslate.title">尊重「不要翻譯」標記</h3>
+          <p data-i18n="feature.notranslate.body">網站作者用 <code>translate="no"</code> 或 <code>notranslate</code> 標成不翻的人名、代號、程式碼原樣保留、不送 API；用字型顯示的圖示也不會被翻成文字而消失</p>
         </div>
       </div>
     </div>
@@ -364,40 +561,303 @@
   <!-- Install Steps -->
   <section>
     <div class="container">
-      <h2>Beta 版手動安裝步驟</h2>
+      <h2 data-i18n="install.heading">Beta 版手動安裝步驟</h2>
       <div class="steps">
         <div class="step">
           <div class="step-num">1</div>
           <div class="step-body">
-            <h3>下載並解壓縮</h3>
-            <p>從上方按鈕下載 <code>.zip</code> 檔案，解壓縮到任意位置</p>
+            <h3 data-i18n="install.step1.title">下載並解壓縮</h3>
+            <p data-i18n="install.step1.body">從上方按鈕下載 <code>.zip</code> 檔案，解壓縮到任意位置</p>
           </div>
         </div>
         <div class="step">
           <div class="step-num">2</div>
           <div class="step-body">
-            <h3>載入擴充功能</h3>
-            <p>開啟 Chrome，前往 <code>chrome://extensions/</code>，打開右上角「開發人員模式」，點「載入未封裝項目」，選擇解壓縮後的 <code>shinkansen</code> 資料夾</p>
+            <h3 data-i18n="install.step2.title">載入擴充功能</h3>
+            <p data-i18n="install.step2.body">開啟 Chrome，前往 <code>chrome://extensions/</code>，打開右上角「開發人員模式」，點「載入未封裝項目」，選擇解壓縮後的 <code>shinkansen</code> 資料夾</p>
           </div>
         </div>
         <div class="step">
           <div class="step-num">3</div>
           <div class="step-body">
-            <h3>設定 API Key</h3>
-            <p>點工具列的 Shinkansen 圖示 → 設定 → 貼上你的 <a href="https://github.com/jimmysu0309/shinkansen/blob/main/API-KEY-SETUP.md" style="color:#2563eb;">Gemini API Key</a>完成！按 <code>Alt+S</code> 用 Gemini 翻譯，或按 <code>Alt+D</code> 用免費的 Google Translate（不需 API Key）</p>
+            <h3 data-i18n="install.step3.title">設定 API Key</h3>
+            <p data-i18n="install.step3.body">點工具列的 Shinkansen 圖示 → 設定 → 貼上你的 Gemini API Key（到 <a href="https://aistudio.google.com/api-keys" style="color:#2563eb;">aistudio.google.com/api-keys</a> 免費建立，<a href="https://github.com/jimmysu0309/shinkansen/blob/main/docs/API-KEY-SETUP.md" style="color:#2563eb;">詳細教學</a>）。設定完成後按 <code>Alt+S</code> 用 Gemini 翻譯，或按 <code>Alt+D</code> 用免費的 Google Translate（不需 API Key）</p>
           </div>
         </div>
       </div>
     </div>
   </section>
 
+  <!-- Report an issue -->
+  <section>
+    <div class="container">
+      <h2 data-i18n="report.heading">回報問題</h2>
+      <p style="text-align:center; color:#555;" data-i18n="report.body">遇到 bug 或有功能建議？歡迎到 <a href="https://github.com/jimmysu0309/shinkansen/issues" style="color:#2563eb;">GitHub Issues</a> 或 <a href="https://x.com/jimmy_su" style="color:#2563eb;">X（Twitter）</a> 回報</p>
+    </div>
+  </section>
+
   <!-- Footer -->
   <footer>
     <div class="container">
-      <p>Shinkansen 採用 <a href="https://github.com/jimmysu0309/shinkansen/blob/main/LICENSE">Elastic License 2.0</a> 授權 · <a href="privacy-policy.html">隱私權政策</a> · <a href="https://github.com/jimmysu0309/shinkansen">原始碼</a></p>
+      <p data-i18n="footer.license">Shinkansen 採用 <a href="https://github.com/jimmysu0309/shinkansen/blob/main/LICENSE">Elastic License 2.0</a> 授權 · <a href="privacy-policy.html">隱私權政策</a> · <a href="release-notes.html">更新紀錄</a> · <a href="https://github.com/jimmysu0309/shinkansen">原始碼</a></p>
       <p style="margin-top:8px; font-style:italic;">No coding skills were harmed in the making of this shit.</p>
     </div>
   </footer>
+
+  <script>
+    (function () {
+      var I18N = {
+        'zh-TW': {
+          'meta.title': 'Shinkansen｜極速、私密、高品質的網頁翻譯體驗',
+          'meta.description': '快速、私密的網頁、文件與 YouTube 字幕翻譯擴充功能，支援 8 種目標語言與多種 AI 引擎，原地替換文字保留排版，瀏覽資料不經過第三方伺服器',
+          'og.title': 'Shinkansen — 網頁翻譯擴充功能',
+          'og.description': '用 AI 翻譯網頁、文件與 YouTube 字幕，保留原始排版，瀏覽資料不經過第三方伺服器',
+
+          'hero.subtitle': '極速、私密、高品質的網頁翻譯體驗',
+          'hero.tagline': '你的瀏覽內容不該經過別人的伺服器<br>Shinkansen 由你的瀏覽器直接呼叫 Google Gemini 翻譯，不經過任何第三方',
+          'btn.cws.text': '從 Chrome Web Store 安裝',
+          'btn.cws.status': '已上架',
+          'btn.amo.text': '從 Firefox Add-ons 安裝',
+          'btn.amo.status': '已上架',
+          'btn.mas.text': '從 Mac App Store 安裝',
+          'btn.mas.status': '已上架',
+          'btn.ios.text': '從 App Store 安裝（iOS / iPadOS）',
+          'btn.ios.status': '已上架',
+          'btn.github.text': 'GitHub 下載 beta 版手動安裝',
+          'hero.sub': '開放原始碼 · <a href="https://github.com/jimmysu0309/shinkansen#readme">使用說明</a> · <a href="release-notes.html">更新紀錄</a> · <a href="https://github.com/jimmysu0309/shinkansen">GitHub</a>',
+
+          'recent.heading': '近期重大更新',
+          'recent.cheaper': '<strong>重翻更省錢</strong>，還原後再翻、網頁晚載入的內容、作者列人名清單不再重複計費；慢模型單批等待放寬到 45 秒，不再中斷後白付費',
+          'recent.math': '<strong>數學公式完整保留</strong>，網頁上以 MathML、MathJax、KaTeX 排版的公式（含化學式）不送翻譯，段落內的行內公式原樣留在譯文中',
+          'recent.xSubtitle': '<strong>X（Twitter）影片字幕翻譯</strong>，帶自動產生字幕的影片開聲音播放時自動翻成目標語言，樣式與位置同 X 原生字幕',
+          'recent.pdf': '<strong>PDF 翻譯版面與穩定性改善</strong>，表格、目錄與圖文頁的版面大幅修正；檔案上限 50 MB / 300 頁，可指定翻譯頁數範圍',
+          'recent.hover': '<strong>懸停翻譯</strong>，按住修飾鍵、游標停在段落上即只翻譯那一段，譯文原地注入；設定頁「翻譯快速鍵」區塊可選修飾鍵與雙語 / 單語顯示，預設關閉',
+          'recent.ios': '<strong>iOS / iPadOS 版</strong>正式登陸 <a href="https://apps.apple.com/tw/app/shinkansen-web-translator/id6776958298">App Store</a>，Safari 擴充功能搭配多指觸控翻譯與懸浮按鈕，開箱即用；iPad 與 iPhone 橫向也能翻譯文件',
+
+          'privacy.heading': '為什麼做 Shinkansen？',
+          'privacy.intro1': '既有的沈浸式網頁翻譯工具會把你瀏覽的每一頁內容傳到第三方伺服器——無論你讀了什麼文章、看了什麼信件，全部都可能被看光',
+          'privacy.intro2': 'Shinkansen 的出發點就是保護你的隱私：',
+          'privacy.point1': '<strong>資料不外傳</strong>：翻譯請求直連 Google Gemini（選 Google Translate 或自訂模型時則直連你選的服務端點），不經過任何第三方伺服器',
+          'privacy.point2': '<strong>設定留在本地</strong>：設定與快取只留在你的瀏覽器（設定可隨瀏覽器帳號同步），不會送到 Shinkansen 的伺服器——因為根本沒有伺服器',
+          'privacy.point3': '<strong>原始碼完全公開</strong>：任何人都可以檢視程式碼，確認沒有後門',
+
+          'compare.before': '翻譯前',
+          'compare.after': '翻譯後',
+          'compare.before.alt': '翻譯前 — Wikipedia 英文原文',
+          'compare.after.alt': '翻譯後 — Shinkansen 將內容翻譯成繁體中文，排版完整保留',
+          'compare.caption': '排版、連結、圖片全部保留，看起來就像原生中文頁面',
+
+          'features.heading': '功能特色',
+          'feature.fast.title': '極速秒翻',
+          'feature.fast.body': '按下翻譯 1 秒看到頁面開始出現譯文，不用等整批 API 回完再一次塞回頁面（限 Gemini）',
+          'feature.layout.title': '保留網頁排版',
+          'feature.layout.body': '原地替換文字，字型、字級、顏色、連結全部保留，看起來就像原生頁面',
+          'feature.hover.title': '懸停翻譯',
+          'feature.hover.body': '按住修飾鍵（Shift / Option（Alt）/ Control 任選）、游標停在段落上就只翻那一段，譯文原地顯示；想先自己讀、只看部分內容時不用翻整頁。預設關閉，設定頁一鍵開啟',
+          'feature.dual.title': '雙語對照',
+          'feature.dual.body': '原文與譯文並列顯示，一眼對照學語言或核對譯文；單語覆蓋與雙語對照可隨時切換',
+          'feature.multilang.title': '多語翻譯 + 多語介面',
+          'feature.multilang.body': '翻譯目標支援繁體中文 / 簡體中文 / 英文 / 日文 / 韓文 / 西班牙文 / 法文 / 德文，介面語言也跟著切換',
+          'feature.docs.title': '文件翻譯',
+          'feature.docs.body': 'PDF / EPUB / Word / TXT / Markdown / HTML / 字幕檔整份翻譯，全部在瀏覽器本機解析；PDF 保留原版面、Word 譯文寫回原檔、EPUB 與字幕可輸出雙語版',
+          'feature.gdocs.title': 'Google Docs 翻譯',
+          'feature.gdocs.body': '在 Google 文件按翻譯，自動在新分頁開啟可翻譯的閱讀版並翻譯整份；編輯畫面以 Canvas 繪製、一般翻譯工具讀不到的文件也能翻',
+          'feature.youtube.title': 'YouTube 字幕翻譯',
+          'feature.youtube.body': '看影片時字幕即時翻譯成你的目標語言，樣式跟原生字幕一致；自動產生的字幕先經 AI 依語意重新分句，從破碎的詞變完整句子。可選雙語對照、可放大字幕，直播連結、Google Drive 與 X（Twitter）影片也適用',
+          'feature.spa.title': '跨頁自動延續翻譯',
+          'feature.spa.body': '翻譯過的頁面點連結開新分頁、按返回鍵、或在同一頁內站內導航都自動接著翻；往下捲動才載入的新內容也會補翻，不用每頁再按一次',
+          'feature.autosites.title': '自動翻譯指定網站',
+          'feature.autosites.body': '把常看的網域加進清單，之後開啟該網站就自動翻譯，不用每次按快速鍵；支援萬用字元，通知會標示「自動翻譯」讓你知道是清單觸發',
+          'feature.floating.title': '懸浮按鈕',
+          'feature.floating.body': '頁面邊緣的懸浮按鈕點一下翻譯、長按切換引擎或叫出選單，位置、大小、透明度可調',
+          'feature.edit.title': '編輯譯文',
+          'feature.edit.body': '翻譯完成後直接在頁面上修改譯文，翻得不理想的地方手動改掉；要列印、存 PDF 或讓閱讀器擷取前先修好',
+          'feature.instapaper.title': '送到 Instapaper',
+          'feature.instapaper.body': '把翻譯後的整篇文章一鍵存進 Instapaper，附翻譯目標語言的文章摘要，日後可以重讀',
+          'feature.glossary.title': '固定術語表',
+          'feature.glossary.body': '自訂翻譯對照表，專有名詞一律用你指定的譯名。分全域與網域兩層，網域規則覆蓋全域；網域後面加路徑（如 <code>example.com/news</code>）可限定到該站的某個專欄或作品',
+          'feature.termconsist.title': '全文術語一致化',
+          'feature.termconsist.body': '翻譯前先掃全文擷取人名與專有名詞對照表，同一個名字從頭到尾翻法一致，長篇報導、小說、人名多的文章最有感。預設關閉，設定頁開啟',
+          'feature.blocklist.title': '禁用詞清單',
+          'feature.blocklist.body': '可編輯的禁用詞清單（目標為繁體中文時預設 26 條，例如視頻 / 軟件 / 數據），可只填禁用詞、或一併指定替換詞，明確要求 LLM 不要使用',
+          'feature.preview.title': '只翻文章開頭',
+          'feature.preview.body': '先翻前幾段預覽再決定是否讀完整篇，大幅節省 token',
+          'feature.cache.title': '翻譯快取',
+          'feature.cache.body': '翻過的段落自動快取，同一頁再開不花錢',
+          'feature.cost.title': '費用透明',
+          'feature.cost.body': '每次翻譯即時顯示花費多少錢，設定頁可回查過去每一筆翻譯紀錄的 token 用量與費用，支援圖表與 CSV 匯出',
+          'feature.engines.title': '三翻譯引擎',
+          'feature.engines.body': 'Gemini + Google Translate + <strong>自訂模型</strong>（OpenAI 相容端點，API 格式可選 Chat Completions 或 Responses，可接 OpenRouter / Together / Ollama 本機等百種模型）並存，依場景自由切換',
+          'feature.zhconvert.title': '簡繁互轉完全免費',
+          'feature.zhconvert.body': '內建 OpenCC 字典本地轉換——<strong>不需 API Key、不打 API、離線可用</strong>，詞組級涵蓋台灣慣用詞（軟件→軟體、視頻→影片）。自動互轉預設開啟，目標是繁體時簡體網頁載入即轉繁體，目標是簡體時反向轉換',
+          'feature.shortcuts.title': '自訂快速鍵',
+          'feature.shortcuts.body': '三組可自訂快速鍵（<code>Alt+A</code> / <code>Alt+S</code> / <code>Alt+D</code>），一鍵切換翻譯引擎與模型',
+          'feature.notranslate.title': '尊重「不要翻譯」標記',
+          'feature.notranslate.body': '網站作者用 <code>translate="no"</code> 或 <code>notranslate</code> 標成不翻的人名、代號、程式碼原樣保留、不送 API；用字型顯示的圖示也不會被翻成文字而消失',
+
+          'install.heading': 'Beta 版手動安裝步驟',
+          'install.step1.title': '下載並解壓縮',
+          'install.step1.body': '從上方按鈕下載 <code>.zip</code> 檔案，解壓縮到任意位置',
+          'install.step2.title': '載入擴充功能',
+          'install.step2.body': '開啟 Chrome，前往 <code>chrome://extensions/</code>，打開右上角「開發人員模式」，點「載入未封裝項目」，選擇解壓縮後的 <code>shinkansen</code> 資料夾',
+          'install.step3.title': '設定 API Key',
+          'install.step3.body': '點工具列的 Shinkansen 圖示 → 設定 → 貼上你的 Gemini API Key（到 <a href="https://aistudio.google.com/api-keys" style="color:#2563eb;">aistudio.google.com/api-keys</a> 免費建立，<a href="https://github.com/jimmysu0309/shinkansen/blob/main/docs/API-KEY-SETUP.md" style="color:#2563eb;">詳細教學</a>）。設定完成後按 <code>Alt+S</code> 用 Gemini 翻譯，或按 <code>Alt+D</code> 用免費的 Google Translate（不需 API Key）',
+
+          'report.heading': '回報問題',
+          'report.body': '遇到 bug 或有功能建議？歡迎到 <a href="https://github.com/jimmysu0309/shinkansen/issues" style="color:#2563eb;">GitHub Issues</a> 或 <a href="https://x.com/jimmy_su" style="color:#2563eb;">X（Twitter）</a> 回報',
+
+          'footer.license': 'Shinkansen 採用 <a href="https://github.com/jimmysu0309/shinkansen/blob/main/LICENSE">Elastic License 2.0</a> 授權 · <a href="privacy-policy.html">隱私權政策</a> · <a href="release-notes.html">更新紀錄</a> · <a href="https://github.com/jimmysu0309/shinkansen">原始碼</a>'
+        },
+        'en': {
+          'meta.title': 'Shinkansen | Fast, private, high-quality web translation',
+          'meta.description': 'A fast, privacy-first translation extension for web pages, documents and YouTube subtitles. 8 target languages, multiple AI engines. In-place text replacement preserves the original layout; your browsing never touches a third-party server.',
+          'og.title': 'Shinkansen — web translation extension',
+          'og.description': 'AI translation for web pages, documents and YouTube subtitles. Original layout preserved. Browsing data never touches a third-party server.',
+
+          'hero.subtitle': 'Fast, private, high-quality web translation',
+          'hero.tagline': 'Your browsing should not pass through someone else\'s server.<br>Shinkansen calls Google Gemini directly from your browser — no&nbsp;third&nbsp;party&nbsp;in&nbsp;between.',
+          'btn.cws.text': 'Install from Chrome Web Store',
+          'btn.cws.status': 'published',
+          'btn.amo.text': 'Install from Firefox Add-ons',
+          'btn.amo.status': 'published',
+          'btn.mas.text': 'Install from Mac App Store',
+          'btn.mas.status': 'published',
+          'btn.ios.text': 'Install from App Store (iOS / iPadOS)',
+          'btn.ios.status': 'published',
+          'btn.github.text': 'Manual install (beta from GitHub)',
+          'hero.sub': 'Open source · <a href="https://github.com/jimmysu0309/shinkansen#readme">Documentation</a> · <a href="release-notes.en.html">Release notes</a> · <a href="https://github.com/jimmysu0309/shinkansen">GitHub</a>',
+
+          'recent.heading': 'Recent major updates',
+          'recent.cheaper': '<strong>Cheaper re-translation</strong> — translating again after restoring, content a page loads later, and author-name lists are no longer billed twice; slow models now get up to 45 seconds per batch instead of being cut off and billed for nothing.',
+          'recent.math': '<strong>Math formulas kept intact</strong> — formulas typeset with MathML, MathJax or KaTeX on web pages (chemical formulas included) are not sent for translation; inline formulas stay in place inside the translated paragraph.',
+          'recent.xSubtitle': '<strong>X (Twitter) video subtitles</strong> — videos with auto-generated captions are translated into your target language when played with sound, styled and positioned like X\'s native captions.',
+          'recent.pdf': '<strong>PDF translation: better layout and stability</strong> — major layout fixes for tables, tables of contents and pages that mix figures with text; files up to 50 MB / 300 pages, with an optional page range.',
+          'recent.hover': '<strong>Hover translation</strong> — hold a modifier key and rest the cursor on a paragraph to translate just that one, in place; pick the modifier and bilingual / monolingual display under "Translation shortcuts" in Settings (off by default).',
+          'recent.ios': '<strong>iOS / iPadOS version</strong> is now on the <a href="https://apps.apple.com/tw/app/shinkansen-web-translator/id6776958298">App Store</a> — Safari extension with multi-finger touch translate and the floating button, ready out of the box. iPad and iPhone (in landscape) can also translate documents.',
+
+          'privacy.heading': 'Why Shinkansen?',
+          'privacy.intro1': 'Existing immersive web-translation tools forward every page you read to a third-party server — every article, every email, all of it potentially visible to someone else.',
+          'privacy.intro2': 'Shinkansen exists to protect your privacy:',
+          'privacy.point1': '<strong>No data forwarding</strong>: translation requests go directly to Google Gemini (or, with Google Translate or a custom model, straight to the endpoint you chose). No third-party server in between.',
+          'privacy.point2': '<strong>Settings stay local</strong>: settings and cache stay in your browser (settings may sync with your browser account); nothing goes to a Shinkansen server — there isn\'t one.',
+          'privacy.point3': '<strong>Fully open source</strong>: anyone can read the code and verify there is no backdoor.',
+
+          'compare.before': 'Before',
+          'compare.after': 'After',
+          'compare.before.alt': 'Before — Wikipedia English original',
+          'compare.after.alt': 'After — Shinkansen translates the content into Traditional Chinese while preserving the layout',
+          'compare.caption': 'Layout, links, and images are preserved — it looks like a native Chinese page.',
+
+          'features.heading': 'Features',
+          'feature.fast.title': 'Instant translation',
+          'feature.fast.body': 'See the page start showing the translation within 1 second of pressing translate. No need to wait for the entire batch to return (Gemini only).',
+          'feature.layout.title': 'Preserves page layout',
+          'feature.layout.body': 'In-place text replacement keeps fonts, sizes, colors, and links intact — it looks like a native page in your language.',
+          'feature.hover.title': 'Hover translation',
+          'feature.hover.body': 'Hold a modifier key (Shift, Option / Alt or Control) and rest the cursor on a paragraph to translate just that one, in place — read ahead or sample a page without translating all of it. Off by default; enable it in Settings.',
+          'feature.dual.title': 'Bilingual side-by-side',
+          'feature.dual.body': 'Original and translation shown together for language learning or proofreading. Switch between overlay and bilingual modes anytime.',
+          'feature.multilang.title': 'Multi-language translation + UI',
+          'feature.multilang.body': 'Translate into Traditional Chinese / Simplified Chinese / English / Japanese / Korean / Spanish / French / German, with the UI switching language too.',
+          'feature.docs.title': 'Document translation',
+          'feature.docs.body': 'PDF / EPUB / Word / TXT / Markdown / HTML / subtitle files, parsed entirely in your browser — PDFs keep their layout, Word output is written back into the original file, EPUB and subtitles can be exported bilingual.',
+          'feature.gdocs.title': 'Google Docs translation',
+          'feature.gdocs.body': 'Press translate on a Google Doc and it opens the readable view in a new tab and translates the whole document — including docs whose canvas-rendered editor other translators cannot read.',
+          'feature.youtube.title': 'YouTube subtitle translation',
+          'feature.youtube.body': 'Captions are translated live into your target language, styled like native captions; auto-generated captions are first re-segmented by AI from broken fragments into full sentences. Optional bilingual display and larger subtitle size; live-stream links, Google Drive and X (Twitter) videos work too.',
+          'feature.spa.title': 'Auto-translate across pages',
+          'feature.spa.body': 'Once a page is translated, opening links in new tabs, pressing Back and navigating within the same app all keep translating; content loaded later as you scroll is picked up too — no need to trigger translation per page.',
+          'feature.autosites.title': 'Auto-translate chosen sites',
+          'feature.autosites.body': 'Add the sites you read often and they translate automatically on load — no shortcut needed. Wildcards are supported, and the notification is tagged so you know it was triggered by your list.',
+          'feature.floating.title': 'Floating button',
+          'feature.floating.body': 'A draggable button at the page edge: tap to translate, long-press to switch engines or open the menu. Position, size and opacity are adjustable.',
+          'feature.edit.title': 'Edit translations in place',
+          'feature.edit.body': 'After translation finishes, edit any passage right on the page to fix awkward wording — before you print, save as PDF or send it to a reader app.',
+          'feature.instapaper.title': 'Send to Instapaper',
+          'feature.instapaper.body': 'Save the whole translated article to Instapaper in one click, with a summary in your target language, for later re-reading.',
+          'feature.glossary.title': 'Custom glossary',
+          'feature.glossary.body': 'Pin terms to your preferred translations. Two layers: global and per-domain, with domain rules taking precedence; append a path (e.g. <code>example.com/news</code>) to scope a glossary to one section or series of a site.',
+          'feature.termconsist.title': 'Document-wide term consistency',
+          'feature.termconsist.body': 'Before translating, the whole article is scanned for names and proper nouns so each one is rendered the same way from start to finish — most noticeable in long reports, fiction and name-heavy pieces. Off by default; enable it in Settings.',
+          'feature.blocklist.title': 'Blocked-word list',
+          'feature.blocklist.body': 'An editable list of words you don\'t want in the translation (26 defaults when the target is Traditional Chinese). Block a word on its own, or pair it with a required replacement — the LLM is explicitly instructed to comply.',
+          'feature.preview.title': 'Translate opening only',
+          'feature.preview.body': 'Preview the first few paragraphs before deciding whether to translate the whole article — saves tokens.',
+          'feature.cache.title': 'Translation cache',
+          'feature.cache.body': 'Already-translated paragraphs are cached automatically — re-opening the same page costs nothing.',
+          'feature.cost.title': 'Transparent pricing',
+          'feature.cost.body': 'Cost is shown live during translation. The settings page tracks token usage and cost for every past run, with charts and CSV export.',
+          'feature.engines.title': 'Three translation engines',
+          'feature.engines.body': 'Gemini + Google Translate + <strong>custom models</strong> (any OpenAI-compatible endpoint, Chat Completions or Responses format — OpenRouter / Together / local Ollama, etc.) coexist. Switch freely depending on context.',
+          'feature.zhconvert.title': 'Free Chinese variant conversion',
+          'feature.zhconvert.body': 'Built-in OpenCC dictionaries convert between Simplified and Traditional Chinese locally — <strong>no API key, no API calls, works offline</strong> — with phrase-level Taiwan-convention mapping. Auto-convert is on by default: Simplified pages convert to Traditional when that is your target, and the other way round when Simplified is.',
+          'feature.shortcuts.title': 'Custom shortcuts',
+          'feature.shortcuts.body': 'Three customizable shortcuts (<code>Alt+A</code> / <code>Alt+S</code> / <code>Alt+D</code>) for switching engines and models on the fly.',
+          'feature.notranslate.title': 'Respects do-not-translate markup',
+          'feature.notranslate.body': 'Names, codes and snippets the site marks with <code>translate="no"</code> or <code>notranslate</code> stay untouched and are never sent to the API; icon-font glyphs are never turned into text.',
+
+          'install.heading': 'Beta manual install',
+          'install.step1.title': 'Download and unzip',
+          'install.step1.body': 'Download the <code>.zip</code> from the button above and unzip it anywhere.',
+          'install.step2.title': 'Load the extension',
+          'install.step2.body': 'Open Chrome, go to <code>chrome://extensions/</code>, enable Developer mode (top right), click "Load unpacked", and select the unzipped <code>shinkansen</code> folder.',
+          'install.step3.title': 'Set up your API key',
+          'install.step3.body': 'Click the Shinkansen icon in the toolbar → Settings → paste your Gemini API key (create one for free at <a href="https://aistudio.google.com/api-keys" style="color:#2563eb;">aistudio.google.com/api-keys</a>, <a href="https://github.com/jimmysu0309/shinkansen/blob/main/docs/API-KEY-SETUP.en.md" style="color:#2563eb;">step-by-step guide</a>). Done! Press <code>Alt+S</code> to translate with Gemini, or <code>Alt+D</code> to use the free Google Translate (no API key needed).',
+
+          'report.heading': 'Report an issue',
+          'report.body': 'Found a bug or have a feature request? Report it on <a href="https://github.com/jimmysu0309/shinkansen/issues" style="color:#2563eb;">GitHub Issues</a> or <a href="https://x.com/jimmy_su" style="color:#2563eb;">X (Twitter)</a>.',
+
+          'footer.license': 'Shinkansen is licensed under <a href="https://github.com/jimmysu0309/shinkansen/blob/main/LICENSE">Elastic License 2.0</a> · <a href="privacy-policy.en.html">Privacy policy</a> · <a href="release-notes.en.html">Release notes</a> · <a href="https://github.com/jimmysu0309/shinkansen">Source code</a>'
+        }
+      };
+
+      function applyI18n(lang) {
+        var dict = I18N[lang] || I18N['en'];
+        document.documentElement.lang = lang;
+        document.documentElement.setAttribute('data-lang', lang);
+
+        if (dict['meta.title']) document.title = dict['meta.title'];
+        var sel = function (q) { return document.querySelector(q); };
+        var setMeta = function (q, v) { var el = sel(q); if (el && v) el.setAttribute('content', v); };
+        setMeta('meta[name="description"]', dict['meta.description']);
+        setMeta('meta[property="og:title"]', dict['og.title']);
+        setMeta('meta[property="og:description"]', dict['og.description']);
+        setMeta('meta[name="twitter:title"]', dict['og.title']);
+        setMeta('meta[name="twitter:description"]', dict['og.description']);
+
+        var nodes = document.querySelectorAll('[data-i18n]');
+        for (var i = 0; i < nodes.length; i++) {
+          var key = nodes[i].getAttribute('data-i18n');
+          if (dict[key] !== undefined) nodes[i].innerHTML = dict[key];
+        }
+        var altNodes = document.querySelectorAll('[data-i18n-alt]');
+        for (var j = 0; j < altNodes.length; j++) {
+          var akey = altNodes[j].getAttribute('data-i18n-alt');
+          if (dict[akey] !== undefined) altNodes[j].setAttribute('alt', dict[akey]);
+        }
+
+        var btns = document.querySelectorAll('.lang-btn');
+        for (var k = 0; k < btns.length; k++) {
+          btns[k].classList.toggle('active', btns[k].getAttribute('data-lang') === lang);
+        }
+      }
+
+      function setLang(lang) {
+        try { localStorage.setItem('shinkansen_lang', lang); } catch (e) {}
+        applyI18n(lang);
+      }
+
+      var initial = document.documentElement.getAttribute('data-lang') || 'en';
+      applyI18n(initial);
+
+      var btns = document.querySelectorAll('.lang-btn');
+      for (var i = 0; i < btns.length; i++) {
+        btns[i].addEventListener('click', function () {
+          setLang(this.getAttribute('data-lang'));
+        });
+      }
+    })();
+  </script>
 
 </body>
 </html>
