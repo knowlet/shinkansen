@@ -672,7 +672,9 @@
 
   // 一批落地、或視窗結束時，沒完成的單位改成失敗。done 不會被蓋掉。
   // 相同單位還有別的請求在飛就先留著，那次請求會自己結算。
-  function failUnfinishedUnits(session, units) {
+  // enqueue：這一批剛失敗。畫面上還沒有譯文的那一行排一次備援。
+  // 視窗收尾只標沒送出的單位，不在這裡排隊。
+  function failUnfinishedUnits(session, units, enqueue) {
     if (!units || !sessionIsCurrent(session) || !SK.YT.active) return;
     let changed = false;
     for (const unit of units) {
@@ -680,7 +682,7 @@
       if (identicalInFlight(session, unit)) continue;
       if (setCueStates(unit.keys, 'failed')) changed = true;
     }
-    if (changed) refreshVisibleCaptions();
+    if (changed) refreshVisibleCaptions(!!enqueue);
   }
 
   function rememberCue(startMs, keys, lines) {
@@ -809,7 +811,8 @@
         .finally(() => {
           releaseUnits(session, still);
           // 這一批沒翻成的，在這一批落地時就失敗。後面的批還在飛，視窗鎖先留著。
-          failUnfinishedUnits(session, still);
+          // 已經在畫面上、而且沒有譯文的，這時排一次備援。
+          failUnfinishedUnits(session, still, true);
         });
     };
 
@@ -941,10 +944,8 @@
       if (!sessionIsCurrent(session) || !YT.active) return;
       const message = err?.message || String(err);
       SK.sendLog('error', 'youtube', 'window translation failed', { error: message });
-      // 失敗視窗不記 coverage、不加 translatedWindows。正在看的視窗才把錯誤留在畫面上。
-      if (windowIsOnScreen(windowStartMs, windowEndMs)) {
-        showCaptionFailure(message, windowStartMs, windowEndMs);
-      }
+      // 失敗視窗不記 coverage、不加 translatedWindows。徽章跟畫譯文用同一個結果。
+      refreshVisibleCaptions(false, { message, windowStartMs, windowEndMs });
     } finally {
       // 送過的單位已經在各自的批次落地時結算。這裡只處理這次沒送出的。
       if (windowUnits && sessionIsCurrent(session) && YT.active) {
@@ -1248,7 +1249,7 @@
     if (!session.flushTimer) scheduleOnTheFlyFlush(session);
   }
 
-  // 這一行現在能不能顯示。備援排隊、captionMap 和畫面上共用這一個結果。
+  // 這一行現在怎麼顯示。畫譯文、排一次備援、失敗徽章都看這個結果。
   function visibleTranslation(line, cue, partial, index) {
     if (cue && (cue.state === 'pending' || (partial && cue.state !== 'failed'))) {
       return { hold: true };
@@ -1261,31 +1262,43 @@
     return {};
   }
 
-  // enqueue 只給字幕或播放事件。重畫本身不排隊，空的成功結果就停在這次。
+  // 畫面上的 cue 只在這裡決定要畫譯文、排一次備援，還是仍沒有譯文。
+  // enqueue 只在字幕變更，或這一批剛失敗時。單純重畫不排隊，空的成功結果就停在這次。
   function renderCaptionWindow(root, enqueue) {
-    if (!root || !SK.YT.active) return;
+    if (!root || !SK.YT.active) return false;
     const spans = [...root.querySelectorAll('.ytp-caption-segment')];
-    if (spans.length === 0) return;
+    if (spans.length === 0) return false;
     const lines = spans.map(captionLine);
     const keys = lines.map(line => (line && line.key) || '');
     const nowMs = (SK.YT.videoEl?.currentTime || 0) * 1000;
     const match = matchActiveCue(keys, nowMs);
     const cue = match && match.cue;
     const partial = !!(match && match.partial);
+    let untranslated = false;
     spans.forEach((el, index) => {
       const line = lines[index];
       const shown = visibleTranslation(line, cue, partial, index);
       paintCaptionSpan(el, line, shown.text);
-      if (enqueue && !shown.hold && shown.text === undefined) queueCaptionMiss(el, line?.key);
+      if (shown.text !== undefined) return;
+      untranslated = true;
+      if (enqueue && !shown.hold) queueCaptionMiss(el, line?.key);
     });
+    return untranslated;
   }
 
-  function refreshVisibleCaptions(enqueue) {
+  function refreshVisibleCaptions(enqueue, failure) {
     const roots = new Set();
     document.querySelectorAll('.ytp-caption-segment').forEach(el => {
       captionWindowsOf(el).forEach(root => roots.add(root));
     });
-    roots.forEach(root => renderCaptionWindow(root, !!enqueue));
+    let untranslated = false;
+    roots.forEach(root => {
+      if (renderCaptionWindow(root, !!enqueue)) untranslated = true;
+    });
+    if (!failure || !windowIsOnScreen(failure.windowStartMs, failure.windowEndMs)) return;
+    // 畫面上的 cue 已經有譯文（含快取）就不蓋失敗徽章。沒有字幕也算還沒翻到。
+    if (document.querySelector('.ytp-caption-segment') && !untranslated) return;
+    showCaptionFailure(failure.message, failure.windowStartMs, failure.windowEndMs);
   }
 
   function scheduleOnTheFlyFlush(session, delayMs) {

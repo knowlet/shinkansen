@@ -35,6 +35,7 @@ test('a failed usage write still returns a cached Google batch', async () => {
   const previousChrome = globalThis.chrome;
   const previousBrowser = globalThis.browser;
   const previousIndexedDB = globalThis.indexedDB;
+  const previousFetch = globalThis.fetch;
   const realSetTimeout = globalThis.setTimeout;
   const realClearTimeout = globalThis.clearTimeout;
   const timers = new Set();
@@ -130,5 +131,7 @@ test('a failed usage write still returns a cached Google batch', async () => {
     globalThis.browser = previousBrowser;
     if (previousIndexedDB === undefined) delete globalThis.indexedDB;
     else globalThis.indexedDB = previousIndexedDB;
+    if (previousFetch === undefined) delete globalThis.fetch;
+    else globalThis.fetch = previousFetch;
   }
 });

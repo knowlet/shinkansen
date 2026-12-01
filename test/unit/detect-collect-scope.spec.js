@@ -1,7 +1,7 @@
 // A block is validated once. Sibling links do not run language detection on
 // the parent again. A leaf inside a nested table is collected when an outer
 // grid cell qualifies, including when that leaf is the recorded failure.
-// A nested table cell is not itself a leaf: translating the page leaves its button.
+// A nested table cell or header cell is not itself a leaf: translating the page leaves its button.
 import { test, expect } from '@playwright/test';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -101,7 +101,8 @@ const CONTENT_SCRIPTS = [
   'content.js',
 ];
 
-test('a nested grid cell keeps its button', async () => {
+for (const cellTag of ['td', 'th']) {
+test(`a nested ${cellTag} keeps its button`, async () => {
   const requests = [];
   const win = new JSDOM(
     `<!DOCTYPE html><html lang="en"><body>
@@ -115,7 +116,7 @@ test('a nested grid cell keeps its button', async () => {
               <table>
                 <tbody>
                   <tr>
-                    <td id="inner">Long message subject <button id="open" type="button">Open</button></td>
+                    <${cellTag} id="inner">Long message subject <button id="open" type="button">Open</button></${cellTag}>
                   </tr>
                 </tbody>
               </table>
@@ -198,3 +199,4 @@ test('a nested grid cell keeps its button', async () => {
     win.close();
   }
 });
+}
