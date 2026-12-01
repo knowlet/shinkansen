@@ -111,10 +111,10 @@
   async function rescanTick() {
     rescanTimer = null;
     if (!STATE.translated) return;
-    const newUnits = SK.collectParagraphs();
+    const newUnits = SK.excludeSessionFailures(SK.collectParagraphs());
     if (newUnits.length > 0) {
       try {
-        const { done, failures } = await SK.translateUnits(newUnits);
+        const { done, failures } = await SK.translateSessionUnits(newUnits);
         if (!STATE.translated) return;
         if (done > 0) {
           SK.sendLog('info', 'translate', 'rescan caught new units', { done, failures: failures.length, attempt: rescanAttempts + 1 });
@@ -192,7 +192,10 @@
 
   // ─── translateUnits ──────────────────────────────────
 
-  SK.translateUnits = async function translateUnits(units, { onProgress, glossary, signal, modelOverride } = {}) {
+  SK.translateUnits = async function translateUnits(units, { onProgress, glossary, signal, modelOverride, session } = {}) {
+    // session 由這一輪翻譯開始時建立並傳進來。await 之後不再讀全域上的 session。
+    const pageSession = session || null;
+    const failureSession = pageSession ? pageSession.failures : null;
     const total = units.length;
     const serialized = units.map(unit => {
       if (unit.kind === 'fragment') {
@@ -227,6 +230,17 @@
       }
     } catch (_) { /* 保持 default */ }
 
+    if (pageSession && !pageResponseIsCurrent(signal, pageSession)) {
+      return {
+        done: 0, total, failures: [],
+        pageUsage: {
+          inputTokens: 0, outputTokens: 0, cachedTokens: 0, costUSD: 0,
+          billedInputTokens: 0, billedCostUSD: 0, cacheHits: 0,
+        },
+        rpdWarning: false,
+      };
+    }
+
     let done = 0;
     const pageUsage = {
       inputTokens: 0, outputTokens: 0, cachedTokens: 0, costUSD: 0,
@@ -242,7 +256,7 @@
     SK.sendLog('info', 'translate', 'translateUnits start', { batches: jobs.length, total, maxConcurrent });
 
     await runWithConcurrency(jobs, maxConcurrent, async (job) => {
-      if (signal?.aborted) return;
+      if (!pageResponseIsCurrent(signal, pageSession)) return;
       const batchIdx = jobs.indexOf(job);
       const t0 = Date.now();
       SK.sendLog('info', 'translate', `batch ${batchIdx + 1}/${jobs.length} start`, { units: job.texts.length, chars: job.chars });
@@ -257,6 +271,7 @@
             setTimeout(() => reject(new Error(`批次逾時（${BATCH_TIMEOUT_MS / 1000}s）`)), BATCH_TIMEOUT_MS)
           ),
         ]);
+        if (!pageResponseIsCurrent(signal, pageSession)) return;
         const elapsed = Date.now() - t0;
         const cacheHit = response?.usage?.cacheHits || 0;
         const apiCalls = job.texts.length - cacheHit;
@@ -274,13 +289,21 @@
         }
         if (response.rpdExceeded) rpdWarning = true;
         if (response.hadMismatch) hadAnyMismatch = true;
-        translations.forEach((tr, j) => SK.injectTranslation(job.units[j], tr, job.slots[j]));
+        const injected = [];
+        translations.forEach((tr, j) => {
+          if (!tr) return;
+          SK.injectTranslation(job.units[j], tr, job.slots[j]);
+          injected.push(job.units[j]);
+        });
+        SK.forgetSessionFailures(injected, failureSession);
         done += job.texts.length;
         if (onProgress) onProgress(done, total, hadAnyMismatch);
       } catch (err) {
+        if (!pageResponseIsCurrent(signal, pageSession)) return;
         const elapsed = Date.now() - t0;
         SK.sendLog('error', 'translate', `batch ${batchIdx + 1}/${jobs.length} FAILED`, { elapsed, start: job.start, error: err.message });
         failures.push({ start: job.start, count: job.texts.length, error: err.message });
+        SK.recordSessionFailures(job.units, job.texts, failureSession);
       }
     });
 
@@ -305,6 +328,38 @@
     const match = location.pathname.match(/^\/document\/d\/([^/]+)/);
     if (!match) return null;
     return `https://docs.google.com/document/d/${match[1]}/mobilebasic`;
+  }
+
+  // 頁面翻譯的身份。SPA 導航先中止舊的那輪，再啟動新的一輪。
+  // 舊的那輪晚點才跑到 abort cleanup 和 finally 時，不能換掉新一輪的失敗表，
+  // 也不能清掉新一輪的 abort controller。
+  let pageTranslationSeq = 0;
+
+  function beginPageTranslation() {
+    pageTranslationSeq += 1;
+    const failures = new WeakMap();
+    const session = { id: pageTranslationSeq, failures };
+    STATE.pageTranslation = session;
+    STATE.sessionFailures = failures;
+    return session;
+  }
+
+  function pageTranslationIsCurrent(session) {
+    return !!session && STATE.pageTranslation === session;
+  }
+
+  // 有傳 session 的呼叫，只在那個物件仍是這一輪時才送出或寫入。
+  // 沒有 session 的呼叫不是頁面翻譯，送出前不再去讀全域上的那一輪。
+  function pageResponseIsCurrent(signal, session) {
+    if (signal?.aborted) return false;
+    if (!session) return true;
+    return STATE.pageTranslation === session;
+  }
+
+  function endPageTranslation(session, controller) {
+    if (!pageTranslationIsCurrent(session)) return;
+    STATE.translating = false;
+    if (STATE.abortController === controller) STATE.abortController = null;
   }
 
   // ─── translatePage ───────────────────────────────────
@@ -370,16 +425,17 @@
       }
     }
 
+    const pageSession = beginPageTranslation();
     STATE.translating = true;
-    STATE.abortController = new AbortController();
+    const abortController = new AbortController();
+    STATE.abortController = abortController;
     const translateStartTime = Date.now();
-    const abortSignal = STATE.abortController.signal;
+    const abortSignal = abortController.signal;
 
     let units = SK.collectParagraphs();
     if (units.length === 0) {
       SK.showToast('error', '找不到可翻譯的內容', { autoHideMs: 3000 });
-      STATE.translating = false;
-      STATE.abortController = null;
+      endPageTranslation(pageSession, abortController);
       return;
     }
 
@@ -491,13 +547,8 @@
       }
     }
 
-    SK.showToast('loading', `${labelPrefix}翻譯中… 0 / ${total}`, {
-      progress: 0,
-      startTimer: true,
-    });
-
     try {
-      if (!glossary && STATE._glossaryPromise) {
+      if (!glossary && STATE._glossaryPromise && pageTranslationIsCurrent(pageSession) && !abortSignal.aborted) {
         try {
           glossary = await Promise.race([
             STATE._glossaryPromise,
@@ -507,29 +558,49 @@
         STATE._glossaryPromise = null;
       }
 
-      const { done, failures, pageUsage, rpdWarning } = await SK.translateUnits(units, {
-        glossary,
-        signal: abortSignal,
-        modelOverride: options.modelOverride || null,
-        onProgress: (d, t, mismatch) => SK.showToast('loading', `${labelPrefix}翻譯中… ${d} / ${t}`, {
-          progress: d / t,
-          mismatch: !!mismatch,
-        }),
-      });
+      // 術語表等待期間，另一輪翻譯可能已經開始。那一輪的 session 才是現在的主人。
+      let done = 0;
+      let failures = [];
+      let pageUsage = {
+        inputTokens: 0, outputTokens: 0, cachedTokens: 0, costUSD: 0,
+        billedInputTokens: 0, billedCostUSD: 0, cacheHits: 0,
+      };
+      let rpdWarning = false;
+      if (pageTranslationIsCurrent(pageSession) && !abortSignal.aborted) {
+        SK.showToast('loading', `${labelPrefix}翻譯中… 0 / ${total}`, {
+          progress: 0,
+          startTimer: true,
+        });
+        ({ done, failures, pageUsage, rpdWarning } = await SK.translateUnits(units, {
+          session: pageSession,
+          glossary,
+          signal: abortSignal,
+          modelOverride: options.modelOverride || null,
+          onProgress: (d, t, mismatch) => SK.showToast('loading', `${labelPrefix}翻譯中… ${d} / ${t}`, {
+            progress: d / t,
+            mismatch: !!mismatch,
+          }),
+        }));
+      }
 
       if (abortSignal.aborted) {
         SK.sendLog('info', 'translate', 'translation aborted', { done, total });
-        if (STATE.originalHTML.size > 0) {
-          STATE.originalHTML.forEach((originalHTML, el) => {
-            el.innerHTML = originalHTML;
-            el.removeAttribute('data-shinkansen-translated');
-          });
-          STATE.originalHTML.clear();
+        if (pageTranslationIsCurrent(pageSession)) {
+          if (STATE.originalHTML.size > 0) {
+            STATE.originalHTML.forEach((originalHTML, el) => {
+              el.innerHTML = originalHTML;
+              el.removeAttribute('data-shinkansen-translated');
+            });
+            STATE.originalHTML.clear();
+          }
+          STATE.translated = false;
+          SK.clearSessionFailures();
+          SK.showToast('success', '已取消翻譯', { progress: 1, stopTimer: true, autoHideMs: 2000 });
         }
-        STATE.translated = false;
-        SK.showToast('success', '已取消翻譯', { progress: 1, stopTimer: true, autoHideMs: 2000 });
         return;
       }
+
+      if (!pageTranslationIsCurrent(pageSession)) return;
 
       if (failures.length) {
         const failedSegs = failures.reduce((s, f) => s + f.count, 0);
@@ -626,12 +697,11 @@
       SK.startSpaObserver();
     } catch (err) {
       SK.sendLog('error', 'translate', 'translatePage error', { error: err.message || String(err) });
-      if (!abortSignal.aborted) {
+      if (!abortSignal.aborted && pageTranslationIsCurrent(pageSession)) {
         SK.showToast('error', `翻譯失敗:${err.message}`, { stopTimer: true });
       }
     } finally {
-      STATE.translating = false;
-      STATE.abortController = null;
+      endPageTranslation(pageSession, abortController);
     }
   };
 
@@ -649,6 +719,7 @@
     STATE.translatedHTML.clear();
     STATE.translated = false;
     STATE.translatedBy = null;  // v1.4.0
+    SK.retirePageTranslation();
     STATE.stickyTranslate = false;
     STATE.stickySlot = null;    // v1.4.12
     browser.runtime.sendMessage({ type: 'CLEAR_BADGE' }).catch(() => {});
@@ -665,7 +736,9 @@
   // <a> 連結（【N】/【/N】）與 atomic 元素（【*N】），其餘 span/b/i/abbr 直接取文字。
   // 相比 v1.4.1 的 serializeWithPlaceholders+⟦→【 轉換，本版大幅減少標記數量
   // （通常 2-4 個，而非 10+），Google MT 不再被過多標記搞亂位置。
-  SK.translateUnitsGoogle = async function translateUnitsGoogle(units, { onProgress, signal } = {}) {
+  SK.translateUnitsGoogle = async function translateUnitsGoogle(units, { onProgress, signal, session } = {}) {
+    const pageSession = session || null;
+    const failureSession = pageSession ? pageSession.failures : null;
     const total = units.length;
 
     // ── 序列化：只標 <a> 連結與 atomic 元素（footnote sup 等），其餘取純文字 ──
@@ -690,7 +763,7 @@
     SK.sendLog('info', 'translate', 'translateUnitsGoogle start', { batches: jobs.length, total });
 
     await runWithConcurrency(jobs, 5, async (job) => {
-      if (signal?.aborted) return;
+      if (!pageResponseIsCurrent(signal, pageSession)) return;
       const batchIdx = jobs.indexOf(job);
       try {
         const response = await Promise.race([
@@ -702,9 +775,11 @@
             setTimeout(() => reject(new Error('批次逾時（90s）')), BATCH_TIMEOUT_MS)
           ),
         ]);
+        if (!pageResponseIsCurrent(signal, pageSession)) return;
         if (!response?.ok) throw new Error(response?.error || '未知錯誤');
         totalChars += response.usage?.chars || 0;
         const translations = response.result;
+        const injected = [];
         translations.forEach((tr, j) => {
           const unit = job.units[j];
           if (!tr) return;
@@ -714,12 +789,16 @@
             ? SK.restoreGoogleTranslateMarkers(tr)
             : tr;
           SK.injectTranslation(unit, restored, slots || []);
+          injected.push(unit);
         });
+        SK.forgetSessionFailures(injected, failureSession);
         done += job.texts.length;
         if (onProgress) onProgress(done, total);
       } catch (err) {
+        if (!pageResponseIsCurrent(signal, pageSession)) return;
         SK.sendLog('error', 'translate', `google batch ${batchIdx + 1} FAILED`, { error: err.message });
         failures.push({ start: job.start, count: job.texts.length, error: err.message });
+        SK.recordSessionFailures(job.units, job.texts, failureSession);
       }
     });
 
@@ -728,6 +807,20 @@
     });
 
     return { done, total, failures, chars: totalChars };
+  };
+
+  // 自動 rescan 只走使用者這次選的引擎。translatedBy 還沒定時不送 Gemini。
+  // session 在送出前讀一次。還原或 SPA 導航會把它清掉，晚到的成功就不能再寫。
+  SK.translateSessionUnits = async function translateSessionUnits(units, options) {
+    const session = STATE.pageTranslation;
+    if (!pageTranslationIsCurrent(session)) {
+      return { done: 0, total: units.length, failures: [] };
+    }
+    const owned = { ...(options || {}), session };
+    if (STATE.translatedBy === 'google') return SK.translateUnitsGoogle(units, owned);
+    if (STATE.translatedBy === 'gemini') return SK.translateUnits(units, owned);
+    SK.sendLog('warn', 'translate', 'rescan has no session engine; skipping', { units: units.length });
+    return { done: 0, total: units.length, failures: [] };
   };
 
   // ─── v1.4.0: Google Translate 翻譯整頁 ──────────────────────
@@ -777,16 +870,17 @@
       }
     }
 
+    const pageSession = beginPageTranslation();
     STATE.translating = true;
-    STATE.abortController = new AbortController();
+    const abortController = new AbortController();
+    STATE.abortController = abortController;
     const translateStartTime = Date.now();
-    const abortSignal = STATE.abortController.signal;
+    const abortSignal = abortController.signal;
 
     let units = SK.collectParagraphs();
     if (units.length === 0) {
       SK.showToast('error', '找不到可翻譯的內容', { autoHideMs: 3000 });
-      STATE.translating = false;
-      STATE.abortController = null;
+      endPageTranslation(pageSession, abortController);
       return;
     }
 
@@ -805,6 +899,7 @@
 
     try {
       const { done, failures, chars } = await SK.translateUnitsGoogle(units, {
+        session: pageSession,
         signal: abortSignal,
         onProgress: (d, t) => SK.showToast('loading', `${labelPrefix}Google 翻譯中… ${d} / ${t}`, {
           progress: d / t,
@@ -812,17 +907,22 @@
       });
 
       if (abortSignal.aborted) {
-        if (STATE.originalHTML.size > 0) {
-          STATE.originalHTML.forEach((originalHTML, el) => {
-            el.innerHTML = originalHTML;
-            el.removeAttribute('data-shinkansen-translated');
-          });
-          STATE.originalHTML.clear();
+        if (pageTranslationIsCurrent(pageSession)) {
+          if (STATE.originalHTML.size > 0) {
+            STATE.originalHTML.forEach((originalHTML, el) => {
+              el.innerHTML = originalHTML;
+              el.removeAttribute('data-shinkansen-translated');
+            });
+            STATE.originalHTML.clear();
+          }
+          STATE.translated = false;
+          SK.clearSessionFailures();
+          SK.showToast('success', '已取消翻譯', { progress: 1, stopTimer: true, autoHideMs: 2000 });
         }
-        STATE.translated = false;
-        SK.showToast('success', '已取消翻譯', { progress: 1, stopTimer: true, autoHideMs: 2000 });
         return;
       }
+
+      if (!pageTranslationIsCurrent(pageSession)) return;
 
       if (failures.length) {
         const failedSegs = failures.reduce((s, f) => s + f.count, 0);
@@ -862,12 +962,11 @@
       SK.startSpaObserver();
     } catch (err) {
       SK.sendLog('error', 'translate', 'translatePageGoogle error', { error: err.message || String(err) });
-      if (!abortSignal.aborted) {
+      if (!abortSignal.aborted && pageTranslationIsCurrent(pageSession)) {
         SK.showToast('error', `翻譯失敗：${err.message}`, { stopTimer: true });
       }
     } finally {
-      STATE.translating = false;
-      STATE.abortController = null;
+      endPageTranslation(pageSession, abortController);
     }
   };
 

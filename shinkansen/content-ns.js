@@ -35,6 +35,110 @@ if (window.__shinkansen_loaded) {
     // v1.4.12: 記錄本次翻譯使用的 preset slot（1/2/3），供 SPA 導航續翻 + 跨 tab sticky 用。
     // null = 非 preset 觸發（例如 autoTranslate 白名單、popup 按鈕舊路徑）。
     stickySlot: null,
+    // 這次翻譯失敗的段落。key 是區塊元素（弱引用）。value 是另一張弱表：
+    // fragment 用它的起點節點，一般段落用元素本身，value 是送出的原文。
+    // 弱表不會把卸下的節點留在還活著的父元素上。
+    sessionFailures: new WeakMap(),
+    pageTranslation: null,
+  };
+
+  // 還原和 SPA 導航結束這一輪，連同它的 controller。
+  // 進行中的請求沒有別的中止點；寫入仍要看這個物件還在不在。
+  SK.retirePageTranslation = function retirePageTranslation() {
+    const controller = SK.STATE.abortController;
+    SK.STATE.pageTranslation = null;
+    SK.STATE.sessionFailures = new WeakMap();
+    SK.STATE.translating = false;
+    SK.STATE.abortController = null;
+    if (controller) controller.abort();
+  };
+
+  // 觀察和收集用的區塊。fragment 是它的容器，一般段落就是該元素。
+  SK.failureBlock = function failureBlock(unit) {
+    if (!unit) return null;
+    if (unit.kind === 'fragment') {
+      if (unit.el && unit.el.nodeType === 1) return unit.el;
+      const parent = unit.startNode && unit.startNode.parentElement;
+      return parent && parent.nodeType === 1 ? parent : null;
+    }
+    return unit.el && unit.el.nodeType === 1 ? unit.el : null;
+  };
+
+  // 失敗紀錄的身份是這一個 fragment，不是整個容器。
+  SK.failureKey = function failureKey(unit) {
+    if (!unit) return null;
+    if (unit.kind === 'fragment') return unit.startNode || null;
+    return unit.el && unit.el.nodeType === 1 ? unit.el : null;
+  };
+
+  // 與 translateUnits / translateUnitsGoogle 送出前的序列化相同，用來比對失敗時的原文。
+  SK.unitRequestText = function unitRequestText(unit) {
+    if (!unit) return '';
+    if (SK.STATE.translatedBy === 'google') {
+      if (unit.kind === 'fragment') return SK.serializeFragmentForGoogleTranslate(unit).text;
+      return SK.serializeForGoogleTranslate(unit.el).text;
+    }
+    if (unit.kind === 'fragment') return SK.serializeFragmentWithPlaceholders(unit).text;
+    const el = unit.el;
+    if (!el) return '';
+    if (!SK.hasPreservableInline(el)) return (el.innerText || '').trim();
+    return SK.serializeWithPlaceholders(el).text;
+  };
+
+  function failureRecords(session, block, create) {
+    let records = session.get(block);
+    if (!records && create) {
+      records = new WeakMap();
+      session.set(block, records);
+    }
+    return records || null;
+  }
+
+  SK.recordSessionFailures = function recordSessionFailures(units, texts, session) {
+    // 結束的 session 晚到的失敗不能寫進現在這張表。
+    if (!session || session !== SK.STATE.sessionFailures) return;
+    const list = units || [];
+    for (let i = 0; i < list.length; i++) {
+      const block = SK.failureBlock(list[i]);
+      const key = SK.failureKey(list[i]);
+      const text = texts?.[i];
+      // 卸下的區塊或起點不再登記。同一 fragment 只留最新的一次原文。
+      if (!block || !key || !block.isConnected || !key.isConnected || typeof text !== 'string') continue;
+      failureRecords(session, block, true).set(key, text);
+    }
+  };
+
+  SK.forgetSessionFailures = function forgetSessionFailures(units, session) {
+    if (!session || session !== SK.STATE.sessionFailures) return;
+    const list = units || [];
+    for (let i = 0; i < list.length; i++) {
+      const block = SK.failureBlock(list[i]);
+      const key = SK.failureKey(list[i]);
+      if (!block || !key) continue;
+      const records = failureRecords(session, block, false);
+      if (!records) continue;
+      records.delete(key);
+      if (key === block) session.delete(block);
+    }
+  };
+
+  SK.clearSessionFailures = function clearSessionFailures() {
+    SK.STATE.sessionFailures = new WeakMap();
+  };
+
+  SK.excludeSessionFailures = function excludeSessionFailures(units) {
+    const failed = SK.STATE.sessionFailures;
+    if (!failed) return units;
+    return units.filter(unit => {
+      const block = SK.failureBlock(unit);
+      const key = SK.failureKey(unit);
+      if (!block || !key) return true;
+      const records = failed.get(block);
+      if (!records) return true;
+      const recorded = records.get(key);
+      if (recorded === undefined) return true;
+      return SK.unitRequestText(unit) !== recorded;
+    });
   };
 
   // v1.4.12: content script 在 storage.sync.translatePresets 尚未寫入時的 fallback

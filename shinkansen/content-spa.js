@@ -16,17 +16,14 @@
   // ─── 重置翻譯狀態 ────────────────────────────────────
 
   function resetForSpaNavigation() {
-    if (STATE.translating && STATE.abortController) {
-      STATE.abortController.abort();
-      STATE.translating = false;
-      STATE.abortController = null;
-    }
+    SK.retirePageTranslation();
     SK.cancelRescan();
     stopSpaObserver();
     STATE.originalHTML.clear();
     STATE.translatedHTML.clear();
     STATE.cache.clear();
     STATE.translated = false;
+    STATE.translatedBy = null;
     STATE._glossaryPromise = null;
     browser.runtime.sendMessage({ type: 'CLEAR_BADGE' }).catch(() => {});
     SK.hideToast();
@@ -138,6 +135,7 @@
     spaObserver.observe(document.body, {
       childList: true,
       subtree: true,
+      characterData: true,
     });
     if (!contentGuardInterval) {
       contentGuardInterval = setInterval(runContentGuard, GUARD_SWEEP_INTERVAL_MS);
@@ -194,12 +192,59 @@
     return restored;
   };
 
+  // 失敗記在 fragment 上，外層的弱鍵是它的區塊。childList 的目標是父元素，
+  // 新增的常常是文字節點，所以要比對這次變動碰到的節點和它們的兄弟。
+  // 同一次 callback 裡，每個碰到的區塊只收集一次，而且只收集那個區塊。
+  function nodesTouchedByMutation(mutation) {
+    const nodes = [];
+    const push = (node) => { if (node) nodes.push(node); };
+    push(mutation.target);
+    if (mutation.type === 'childList') {
+      mutation.addedNodes.forEach(push);
+      mutation.removedNodes.forEach(push);
+      mutation.addedNodes.forEach(node => push(node.previousSibling));
+      mutation.addedNodes.forEach(node => push(node.nextSibling));
+      mutation.removedNodes.forEach(node => push(node.previousSibling));
+      mutation.removedNodes.forEach(node => push(node.nextSibling));
+    }
+    return nodes;
+  }
+
+  function failedTextsChanged(mutations) {
+    const failed = STATE.sessionFailures;
+    if (!failed || typeof SK.collectParagraphs !== 'function') return false;
+    const blocks = new Set();
+    for (const mutation of mutations) {
+      if (mutation.type !== 'characterData' && mutation.type !== 'childList') continue;
+      for (const node of nodesTouchedByMutation(mutation)) {
+        let el = node.nodeType === 1 ? node : node.parentElement;
+        while (el) {
+          if (failed.has(el)) blocks.add(el);
+          el = el.parentElement || null;
+        }
+      }
+    }
+    for (const block of blocks) {
+      const records = failed.get(block);
+      if (!records) continue;
+      const units = SK.collectParagraphs(block, null, { scoped: true });
+      for (const unit of units) {
+        if (SK.failureBlock(unit) !== block) continue;
+        const key = SK.failureKey(unit);
+        if (!key) continue;
+        const recorded = records.get(key);
+        if (recorded !== undefined && recorded !== SK.unitRequestText(unit)) return true;
+      }
+    }
+    return false;
+  }
+
   function onSpaObserverMutations(mutations) {
     if (!STATE.translated) { stopSpaObserver(); return; }
     if (spaObserverRescanCount >= SK.SPA_OBSERVER_MAX_RESCANS) return;
 
-    const hasNewContent = mutations.some(m =>
-      m.type === 'childList' && m.addedNodes.length > 0 &&
+    const hasNewContent = failedTextsChanged(mutations) || mutations.some(m =>
+      (m.type === 'childList' && m.addedNodes.length > 0 &&
       // 排除已翻譯節點內部的變動
       !(m.target.nodeType === 1 && m.target.closest?.('[data-shinkansen-translated]')) &&
       // v1.2.13: 排除 YouTube 字幕容器的 DOM 變動（字幕翻譯替換文字時不觸發 SPA rescan）
@@ -208,7 +253,7 @@
         n.nodeType === Node.ELEMENT_NODE && n.textContent.trim().length > 10 &&
         !n.classList?.contains('ytp-caption-segment') &&
         !n.closest?.('.ytp-caption-window-container')
-      )
+      ))
     );
     if (!hasNewContent) return;
 
@@ -240,7 +285,7 @@
     }
     spaObserverRescanCount++;
 
-    let newUnits = SK.collectParagraphs();
+    let newUnits = SK.excludeSessionFailures(SK.collectParagraphs());
     if (newUnits.length === 0) return;
 
     // v1.2.1: 過濾掉此 SPA session 內已翻譯過的文字，防止頁面 widget 週期性重設 DOM 造成無限迴圈
@@ -260,20 +305,25 @@
     SK.sendLog('info', 'spa', `SPA observer rescan #${spaObserverRescanCount}`, { newUnits: newUnits.length });
     SK.showToast('loading', `翻譯新內容… 0 / ${newUnits.length}`, { progress: 0, startTimer: true });
     try {
-      const { done, failures } = await SK.translateUnits(newUnits, {
+      const { done, failures } = await SK.translateSessionUnits(newUnits, {
         onProgress: (d, t) => SK.showToast('loading', `翻譯新內容… ${d} / ${t}`, {
           progress: d / t,
         }),
       });
       if (!STATE.translated) return;
-      if (done > 0) {
-        SK.sendLog('info', 'spa', `SPA observer rescan #${spaObserverRescanCount} done`, { done, failures: failures.length });
-        const failedCount = failures.length;
+      const failedCount = failures.length;
+      if (done === 0) {
         if (failedCount > 0) {
-          SK.showToast('error', `新內容翻譯部分失敗:${failedCount} / ${newUnits.length} 段`, { stopTimer: true });
-        } else {
-          SK.showToast('success', `已翻譯 ${done} 段新內容`, { progress: 1, stopTimer: true, autoHideMs: 2000 });
+          SK.sendLog('warn', 'spa', `SPA observer rescan #${spaObserverRescanCount} failed`, { failures: failedCount });
+          SK.showToast('error', `新內容翻譯失敗:${failures[0].error}`, { stopTimer: true });
         }
+        return;
+      }
+      SK.sendLog('info', 'spa', `SPA observer rescan #${spaObserverRescanCount} done`, { done, failures: failedCount });
+      if (failedCount > 0) {
+        SK.showToast('error', `新內容翻譯部分失敗:${failedCount} / ${newUnits.length} 段`, { stopTimer: true });
+      } else {
+        SK.showToast('success', `已翻譯 ${done} 段新內容`, { progress: 1, stopTimer: true, autoHideMs: 2000 });
       }
     } catch (err) {
       SK.sendLog('warn', 'spa', 'SPA observer rescan failed', { error: err.message });

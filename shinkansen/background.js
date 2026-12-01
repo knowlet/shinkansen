@@ -695,8 +695,11 @@ async function handleTranslateGoogle(payload, sender, cacheSuffix) {
 
     // 3. 寫回快取
     await cache.setBatch(missingTexts, fresh, cacheSuffix);
+  }
 
-    // 4. 記錄用量（費用 $0，以字元計）
+  // 整批都在快取裡時 chars 是 0，仍記 cacheHits。內容腳本不再寫第二筆。
+  // 用量寫不進去不能把已經到手的譯文變成錯誤。
+  try {
     await usageDB.logTranslation({
       url: sender?.tab?.url || '',
       title: '',
@@ -713,9 +716,13 @@ async function handleTranslateGoogle(payload, sender, cacheSuffix) {
       durationMs: 0,
       timestamp: Date.now(),
     });
+  } catch (err) {
+    debugLog('warn', 'usage', 'google usage log failed', {
+      error: err?.message || String(err),
+    });
   }
 
-  // 5. 合併結果
+  // 4. 合併結果
   const result = cached.slice();
   missingIdxs.forEach((idx, k) => { result[idx] = fresh[k]; });
 

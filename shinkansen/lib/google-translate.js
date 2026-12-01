@@ -44,8 +44,17 @@ export async function translateGoogleBatch(texts) {
   for (const group of groups) {
     const joined = group.map(g => g.text).join(SEP);
     const parts = await _fetchTranslate(joined);
+    // Never return/cache positional guesses when the separator was changed.
+    if (parts.length !== group.length) {
+      throw new Error(`Google Translate segment count mismatch: expected ${group.length}, received ${parts.length}`);
+    }
+    // 拆開之後才看得到每一段。有原文的段落若對到空譯文，段數仍然相符，
+    // 頁面會留下英文並把它算進完成數。整組退回，不採用部分結果。
+    if (group.some((g, j) => g.text.length > 0 && parts[j].length === 0)) {
+      throw new Error(`Google Translate empty segment for nonempty input: expected ${group.length} translations`);
+    }
     group.forEach((g, j) => {
-      result[g.idx] = parts[j] ?? g.text; // 解析失敗時 fallback 原文
+      result[g.idx] = parts[j];
     });
   }
 
@@ -67,10 +76,11 @@ async function _fetchTranslate(text) {
   const data = await resp.json();
   // 回應格式：[[[譯文片段, 原文片段, ...], ...], ...]
   // 取 data[0] 的所有陣列元素的第一個欄位串接即完整譯文
-  const full = (data[0] || [])
-    .filter(Array.isArray)
-    .map(chunk => chunk[0] || '')
-    .join('');
+  const chunks = (data[0] || []).filter(Array.isArray);
+  // 譯文欄必須是有內容的字串。零個 chunk，或 chunk 在但欄位是 null / 空字串，
+  // 都不是一段空譯文。''.split(SEP) 會得到 ['']，單段 group 的數量檢查會放行。
+  const translated = chunks.map(chunk => (typeof chunk[0] === 'string' ? chunk[0] : ''));
+  if (translated.length === 0 || translated.every(part => part.length === 0)) return [];
 
-  return full.split(SEP);
+  return translated.join('').split(SEP);
 }

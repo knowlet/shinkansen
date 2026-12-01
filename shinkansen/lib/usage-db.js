@@ -52,10 +52,21 @@ export async function logTranslation(record) {
   const db = await getDB();
   return new Promise((resolve, reject) => {
     const tx = db.transaction(STORE_NAME, 'readwrite');
-    const store = tx.objectStore(STORE_NAME);
-    const req = store.add(record);
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error);
+    const req = tx.objectStore(STORE_NAME).add(record);
+    let settled = false;
+    const fail = (error) => {
+      if (settled) return;
+      settled = true;
+      reject(error || tx.error || new Error('usage write aborted'));
+    };
+    // add() 成功只代表請求被接受。交易 abort 時紀錄不會留下，這裡要失敗。
+    tx.oncomplete = () => {
+      if (settled) return;
+      settled = true;
+      resolve(req.result);
+    };
+    tx.onabort = () => fail(tx.error);
+    tx.onerror = () => fail(tx.error);
   });
 }
 
