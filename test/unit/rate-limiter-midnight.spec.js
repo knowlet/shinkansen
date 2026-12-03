@@ -1,5 +1,6 @@
 import { test, expect } from '@playwright/test';
 import fs from 'node:fs';
+import { setImmediate } from 'node:timers/promises';
 import vm from 'node:vm';
 
 const source = fs.readFileSync(new URL('../../shinkansen/lib/rate-limiter.js', import.meta.url), 'utf8')
@@ -27,7 +28,6 @@ function setup({ rpm = 1, tpm = 100, rpd = 1 } = {}) {
   return { limiter, store, local, advance(ms) { now += ms; }, setTime(value) { now = value; } };
 }
 function gate() { let resolve; const promise = new Promise(r => { resolve = r; }); return { promise, resolve }; }
-async function settle() { for (let i = 0; i < 30; i++) await Promise.resolve(); }
 
 for (const dimension of ['rpm', 'tpm']) {
   test(`${dimension} wait crossing midnight accounts to the new Pacific day`, async () => {
@@ -52,11 +52,13 @@ test('concurrent midnight waiters recheck slots after asynchronous rollover', as
   const admitted = [];
   const a = h.limiter.acquire(1).then(r => admitted.push(r));
   const b = h.limiter.acquire(1).then(r => admitted.push(r));
-  await settle();
+  // The fixture uses explicit gates for sleeps and virtual time. Let the
+  // runnable promise jobs drain without guessing how many the VM uses.
+  await setImmediate();
   expect(sleeps).toHaveLength(2);
   h.setTime(afterMidnight);
   for (const g of sleeps.slice()) g.resolve();
-  await settle();
+  await setImmediate();
   expect(admitted).toHaveLength(1);
   expect(admitted[0].rpdExceeded).toBe(false);
   expect(h.limiter.snapshot().rpdUsed).toBe(1);
@@ -116,10 +118,17 @@ test('rollover persistence spanning another midnight rechecks the day', async ()
   await h.limiter.acquire(1);
   h.setTime(afterMidnight);
   const g = gate();
+  const persistenceStarted = gate();
   const set = h.local.set;
-  h.local.set = async items => { if (newKey in items) await g.promise; return set(items); };
+  h.local.set = async items => {
+    if (newKey in items) {
+      persistenceStarted.resolve(true);
+      await g.promise;
+    }
+    return set(items);
+  };
   const pending = h.limiter.acquire(1);
-  await settle();
+  expect(await Promise.race([persistenceStarted.promise, pending.then(() => false)])).toBe(true);
   h.advance(24 * 60 * 60 * 1000);
   g.resolve();
   expect((await pending).rpdExceeded).toBe(false);
