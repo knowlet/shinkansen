@@ -199,9 +199,14 @@ export async function getBatch(texts, keySuffix = '') {
   const stored = await browser.storage.local.get(keys);
   // v0.85 → v1.0.4: 讀取時累積命中條目的時間戳到 pendingTouches，
   // 由 debounce 計時器統一 flush，減少寫入頻率（原本每次 getBatch 都寫一次）。
-  const results = keys.map(k => {
+  const googleCache = keySuffix === '_gt' || keySuffix === '_gt_yt';
+  const results = keys.map((k, i) => {
     if (!(k in stored)) return null;
     const val = extractValue(stored[k]);
+    // Ignore old blank Google translations before queuing an LRU touch.
+    // A deferred touch of a rejected value could overwrite its replacement.
+    if (googleCache && typeof val === 'string' && !val.trim() &&
+        typeof texts[i] === 'string' && texts[i].trim()) return null;
     if (val != null) {
       pendingTouches[k] = wrapValue(val);
     }

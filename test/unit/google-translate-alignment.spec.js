@@ -71,3 +71,27 @@ test('preserves correctly aligned responses and character accounting', async () 
     translations: ['第一段', '第二段'], chars: 11,
   });
 });
+
+test('rejects whitespace-only output for a nonblank single input', async () => {
+  globalThis.fetch = async () => ({
+    ok: true,
+    json: async () => [[[' \t\u00a0', 'source']]],
+  });
+  await expect(translateGoogleBatch(['source'])).rejects.toThrow(/empty segment for nonempty input/);
+});
+
+test('rejects a whitespace-only segment even when batch cardinality matches', async () => {
+  globalThis.fetch = async () => ({
+    ok: true,
+    json: async () => [[['\n\u00a0', 'first'], [SEP], [' 乙 ', 'second']]],
+  });
+  await expect(translateGoogleBatch(['first', 'second'])).rejects.toThrow(/empty segment for nonempty input/);
+});
+
+test('preserves legitimate surrounding whitespace and blank input slots', async () => {
+  globalThis.fetch = async () => ({
+    ok: true,
+    json: async () => [[[' 乙 ', 'first'], [SEP], ['  ', '  ']]],
+  });
+  await expect(translateGoogleBatch(['first', '  '])).resolves.toEqual({ translations: [' 乙 ', '  '], chars: 7 });
+});

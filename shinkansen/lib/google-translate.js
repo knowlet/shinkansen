@@ -50,7 +50,7 @@ export async function translateGoogleBatch(texts) {
     }
     // 拆開之後才看得到每一段。有原文的段落若對到空譯文，段數仍然相符，
     // 頁面會留下英文並把它算進完成數。整組退回，不採用部分結果。
-    if (group.some((g, j) => g.text.length > 0 && parts[j].length === 0)) {
+    if (group.some((g, j) => g.text.trim().length > 0 && parts[j].trim().length === 0)) {
       throw new Error(`Google Translate empty segment for nonempty input: expected ${group.length} translations`);
     }
     group.forEach((g, j) => {
