@@ -30,6 +30,72 @@ const EVICTION_CHECK_INTERVAL_MS = 30_000; // 最多每 30 秒檢查一次
 const pendingTouches = {};
 let touchFlushTimer = null;
 const TOUCH_FLUSH_DELAY_MS = 5000; // 5 秒後統一 flush
+// 清除期間不更新讀取時間戳；跨越清除邊界的讀取也不能回寫舊值。
+let touchGeneration = 0;
+let activeClears = 0;
+// All cache mutations share one FIFO, including quota eviction and LRU touches.
+// A browser storage call already in progress cannot be canceled. Bound only the
+// wait to ENTER the queue; never report a successful clear while a write can
+// still finish afterwards. Expired waiting jobs are removed, not run later.
+const MUTATION_WAIT_MS = 10_000;
+const mutationQueue = [];
+let mutationRunning = false;
+
+class CacheBusyError extends Error {
+  constructor() {
+    super('快取儲存仍在忙碌，請稍後重試');
+  }
+}
+
+function startMutation(job) {
+  mutationRunning = true;
+  if (job.timer !== null) clearTimeout(job.timer);
+  Promise.resolve().then(job.operation).then(job.resolve, job.reject).finally(() => {
+    const next = mutationQueue.shift();
+    if (next) startMutation(next);
+    else mutationRunning = false;
+  });
+}
+
+function mutateCache(operation) {
+  return new Promise((resolve, reject) => {
+    const job = { operation, resolve, reject, timer: null };
+    if (!mutationRunning) {
+      startMutation(job);
+      return;
+    }
+    job.timer = setTimeout(() => {
+      const index = mutationQueue.indexOf(job);
+      if (index === -1) return;
+      mutationQueue.splice(index, 1);
+      reject(new CacheBusyError());
+    }, MUTATION_WAIT_MS);
+    mutationQueue.push(job);
+  });
+}
+
+// Translation succeeds even if an optional cache write cannot enter the queue.
+async function cacheBestEffort(operation) {
+  try {
+    return await mutateCache(operation);
+  } catch (err) {
+    if (!(err instanceof CacheBusyError)) throw err;
+  }
+}
+
+function writeTouches(updates) {
+  mutateCache(async () => {
+    const current = await browser.storage.local.get(Object.keys(updates));
+    const touches = {};
+    for (const [key, update] of Object.entries(updates)) {
+      const entry = current[key];
+      const value = extractValue(entry);
+      if (value == null || JSON.stringify(value) !== JSON.stringify(update.v)) continue;
+      touches[key] = { v: value, t: Math.max(extractTimestamp(entry), update.t) };
+    }
+    if (Object.keys(touches).length) await browser.storage.local.set(touches);
+  }).catch(() => {});
+}
 
 function scheduleTouchFlush() {
   if (touchFlushTimer) return; // 已排程，不重複
@@ -43,7 +109,7 @@ function flushTouches() {
   if (!keys.length) return;
   // 清空 pending（先清再寫，避免 flush 期間的新 touch 被漏掉）
   for (const k of keys) delete pendingTouches[k];
-  browser.storage.local.set(updates).catch(() => {}); // fire-and-forget
+  writeTouches(updates); // fire-and-forget，但 clearAll 會等待已開始的寫入
 }
 
 async function hashText(text) {
@@ -194,6 +260,7 @@ async function proactiveEvictionCheck() {
  */
 export async function getBatch(texts, keySuffix = '') {
   if (!texts.length) return [];
+  const generation = touchGeneration;
   const hashes = await Promise.all(texts.map(hashText));
   const keys = hashes.map(h => KEY_PREFIX + h + keySuffix);
   const stored = await browser.storage.local.get(keys);
@@ -202,7 +269,7 @@ export async function getBatch(texts, keySuffix = '') {
   const results = keys.map(k => {
     if (!(k in stored)) return null;
     const val = extractValue(stored[k]);
-    if (val != null) {
+    if (val != null && generation === touchGeneration && activeClears === 0) {
       pendingTouches[k] = wrapValue(val);
     }
     return val;
@@ -221,18 +288,20 @@ export async function getBatch(texts, keySuffix = '') {
  */
 export async function setBatch(texts, translations, keySuffix = '') {
   if (!texts.length) return;
-  const hashes = await Promise.all(texts.map(hashText));
-  const updates = {};
-  for (let i = 0; i < texts.length; i++) {
-    if (translations[i]) {
-      updates[KEY_PREFIX + hashes[i] + keySuffix] = wrapValue(translations[i]);
+  const wrote = await cacheBestEffort(async () => {
+    const hashes = await Promise.all(texts.map(hashText));
+    const updates = {};
+    for (let i = 0; i < texts.length; i++) {
+      if (translations[i]) {
+        updates[KEY_PREFIX + hashes[i] + keySuffix] = wrapValue(translations[i]);
+      }
     }
-  }
-  if (Object.keys(updates).length) {
+    if (!Object.keys(updates).length) return false;
     await safeStorageSet(updates);
-    // 非同步檢查是否需要提前淘汰（不阻塞翻譯流程）
-    proactiveEvictionCheck().catch(() => {});
-  }
+    return true;
+  });
+  // Recheck actual current usage under the same mutation queue.
+  if (wrote) mutateCache(proactiveEvictionCheck).catch(() => {});
 }
 
 /**
@@ -241,6 +310,7 @@ export async function setBatch(texts, translations, keySuffix = '') {
  * @returns {Promise<Array|null>} 快取命中時回傳術語陣列，否則 null
  */
 export async function getGlossary(inputHash) {
+  const generation = touchGeneration;
   const key = GLOSSARY_PREFIX + inputHash;
   const stored = await browser.storage.local.get(key);
   if (!(key in stored)) return null;
@@ -249,7 +319,9 @@ export async function getGlossary(inputHash) {
   if (Array.isArray(entry)) return entry;
   if (entry && typeof entry === 'object' && Array.isArray(entry.v)) {
     // 更新時間戳（fire-and-forget）
-    browser.storage.local.set({ [key]: { v: entry.v, t: Date.now() } }).catch(() => {});
+    if (generation === touchGeneration && activeClears === 0) {
+      writeTouches({ [key]: { v: entry.v, t: Date.now() } });
+    }
     return entry.v;
   }
   return null;
@@ -262,7 +334,7 @@ export async function getGlossary(inputHash) {
  */
 export async function setGlossary(inputHash, glossary) {
   const key = GLOSSARY_PREFIX + inputHash;
-  await safeStorageSet({ [key]: { v: glossary, t: Date.now() } });
+  await cacheBestEffort(() => safeStorageSet({ [key]: { v: glossary, t: Date.now() } }));
 }
 
 /** v0.69: 計算文字 SHA-1（匯出給 background 使用）。 */
@@ -272,12 +344,23 @@ export { hashText };
  * 清除所有翻譯快取與術語表快取（保留版本標記等其他 local storage 內容）。
  */
 export async function clearAll() {
-  const all = await browser.storage.local.get(null);
-  const toRemove = Object.keys(all).filter(k => k.startsWith(KEY_PREFIX) || k.startsWith(GLOSSARY_PREFIX));
-  if (toRemove.length) {
-    await browser.storage.local.remove(toRemove);
+  activeClears++;
+  touchGeneration++;
+  if (touchFlushTimer !== null) clearTimeout(touchFlushTimer);
+  touchFlushTimer = null;
+  for (const key of Object.keys(pendingTouches)) delete pendingTouches[key];
+  try {
+    return await mutateCache(async () => {
+      const all = await browser.storage.local.get(null);
+      const toRemove = Object.keys(all).filter(k => k.startsWith(KEY_PREFIX) || k.startsWith(GLOSSARY_PREFIX));
+      if (toRemove.length) await browser.storage.local.remove(toRemove);
+      return toRemove.length;
+    });
+  } finally {
+    // 清除期間開始的讀取即使稍後才回來，也不得重新寫入舊快取。
+    touchGeneration++;
+    activeClears--;
   }
-  return toRemove.length;
 }
 
 /**
