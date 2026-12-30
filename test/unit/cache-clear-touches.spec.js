@@ -7,25 +7,26 @@ function deferred() {
   return { promise, resolve, reject };
 }
 
-let cache, store, timers, hooks, writes, originalChrome, originalSetTimeout, originalClearTimeout;
+let cache, store, timers, deadlines, hooks, writes, originalChrome, originalSetTimeout, originalClearTimeout;
 let moduleId = 0;
 
 test.beforeEach(async () => {
   store = { settings: { preserved: true } };
   timers = new Map();
+  deadlines = new Map();
   hooks = {};
   writes = [];
   originalChrome = globalThis.chrome;
   originalSetTimeout = globalThis.setTimeout;
   originalClearTimeout = globalThis.clearTimeout;
   globalThis.setTimeout = (callback, delay, ...args) => {
-    if (delay !== 5000) return originalSetTimeout(callback, delay, ...args);
+    if (delay !== 5000 && delay !== 10000) return originalSetTimeout(callback, delay, ...args);
     const id = {};
-    timers.set(id, () => callback(...args));
+    (delay === 5000 ? timers : deadlines).set(id, () => callback(...args));
     return id;
   };
   globalThis.clearTimeout = id => {
-    if (!timers.delete(id)) originalClearTimeout(id);
+    if (!timers.delete(id) && !deadlines.delete(id)) originalClearTimeout(id);
   };
   globalThis.chrome = { storage: {
     sync: { get: async () => ({}), remove: async () => {} },
@@ -54,6 +55,7 @@ test.beforeEach(async () => {
 
 test.afterEach(() => {
   timers.clear();
+  deadlines.clear();
   globalThis.chrome = originalChrome;
   globalThis.setTimeout = originalSetTimeout;
   globalThis.clearTimeout = originalClearTimeout;
@@ -82,6 +84,7 @@ test('clear cancels queued touches and does not resurrect deleted translations',
   expect(await cache.getBatch(['hello'])).toEqual(['old translation']);
   expect(timers.size).toBe(1);
   expect(await cache.clearAll()).toBe(1);
+  expect(timers.size).toBe(0);
   flushTimers();
   await Promise.resolve();
   expectEmpty();
@@ -142,7 +145,7 @@ for (const kind of ['translation', 'glossary']) {
       releaseRemove.resolve();
       await clearing;
       releaseRead.resolve();
-      await reading;
+      expect(await reading).toEqual(kind === 'translation' ? ['old translation'] : [{ source: 'hello', target: 'old' }]);
       flushTimers();
       await Promise.resolve();
       expectEmpty();
@@ -151,27 +154,26 @@ for (const kind of ['translation', 'glossary']) {
   }
 }
 
-test('concurrent clears suppress touches until both finish and allow later reads', async () => {
+test('concurrent clears serialize removals and suppress touches until both finish', async () => {
   const key = await seed();
   await cache.getBatch(['hello']);
-  const firstEntered = deferred(), secondEntered = deferred();
-  const releaseFirst = deferred(), releaseSecond = deferred();
+  const firstEntered = deferred(), releaseFirst = deferred();
   let removes = 0;
   hooks.remove = async () => {
-    if (++removes === 1) { firstEntered.resolve(); await releaseFirst.promise; }
-    else { secondEntered.resolve(); await releaseSecond.promise; }
+    removes++;
+    firstEntered.resolve();
+    await releaseFirst.promise;
   };
   const first = cache.clearAll();
   await firstEntered.promise;
   const second = cache.clearAll();
-  await secondEntered.promise;
+  expect(await cache.getBatch(['hello'])).toEqual(['old translation']);
+  expect(timers.size).toBe(0);
+  expect(removes).toBe(1);
   releaseFirst.resolve();
-  await first;
-  store[key] = { v: 'read while second clear is active', t: 1 };
-  await cache.getBatch(['hello']);
-  flushTimers();
-  releaseSecond.resolve();
-  await second;
+  expect(await first).toBe(1);
+  expect(await second).toBe(0);
+  expect(removes).toBe(1);
   expectEmpty();
   expect(writes).toEqual([]);
   hooks.remove = null;
@@ -179,7 +181,7 @@ test('concurrent clears suppress touches until both finish and allow later reads
   expect(await cache.getBatch(['hello'])).toEqual(['fresh']);
   expect(timers.size).toBe(1);
   flushTimers();
-  await Promise.resolve();
+  await new Promise(resolve => setImmediate(resolve));
   expect(store[key].v).toBe('fresh');
   expect(await cache.clearAll()).toBe(1);
   expect(await cache.clearAll()).toBe(0);
@@ -196,7 +198,7 @@ for (const operation of ['get', 'remove']) {
     expect(await cache.getBatch(['hello'])).toEqual(['old translation']);
     expect(timers.size).toBe(1);
     flushTimers();
-    await Promise.resolve();
+    await new Promise(resolve => setImmediate(resolve));
     expect(store[key].t).toBeGreaterThan(1);
     expect(await cache.clearAll()).toBe(1);
     expectEmpty();
@@ -231,4 +233,111 @@ test('version-triggered clearing cannot be undone by a queued touch', async () =
   await Promise.resolve();
   expectEmpty();
   expect(store.__cacheVersion).toBe('new');
+});
+
+for (const kind of ['translation', 'glossary']) {
+  const put = (cache, value) => kind === 'translation'
+    ? cache.setBatch(['hello'], [value])
+    : cache.setGlossary('example', [{ source: 'hello', target: value }]);
+  const read = cache => kind === 'translation'
+    ? cache.getBatch(['hello'])
+    : cache.getGlossary('example');
+  const result = value => kind === 'translation'
+    ? [value]
+    : [{ source: 'hello', target: value }];
+
+  test(`clear runs after earlier ${kind} write and before later write`, async () => {
+    const entered = deferred(), release = deferred();
+    let blocked = false;
+    hooks.set = async () => {
+      if (blocked) return;
+      blocked = true;
+      entered.resolve();
+      await release.promise;
+    };
+    const earlier = put(cache, 'before');
+    await entered.promise;
+    const clearing = cache.clearAll();
+    const later = put(cache, 'after');
+    await new Promise(resolve => setImmediate(resolve));
+    expect(writes.length).toBe(1);
+    release.resolve();
+    await earlier;
+    expect(await clearing).toBe(1);
+    await later;
+    expect(await read(cache)).toEqual(result('after'));
+    expect(await cache.clearAll()).toBe(1);
+    expectEmpty();
+  });
+
+  test(`hung ${kind} touch causes clear failure, not false success or deferred deletion`, async () => {
+    await put(cache, 'before');
+    const entered = deferred(), release = deferred();
+    hooks.set = async () => { entered.resolve(); await release.promise; };
+    expect(await read(cache)).toEqual(result('before'));
+    flushTimers();
+    await entered.promise;
+    const clearing = cache.clearAll();
+    const failure = expect(clearing).rejects.toThrow('快取儲存仍在忙碌');
+    expect(deadlines.size).toBe(1);
+    for (const [id, callback] of [...deadlines]) {
+      deadlines.delete(id);
+      callback();
+    }
+    await failure;
+    expect(await read(cache)).toEqual(result('before'));
+    hooks.set = null;
+    release.resolve();
+    await put(cache, 'after');
+    expect(await read(cache)).toEqual(result('after'));
+    expect(await cache.clearAll()).toBe(1);
+    expectEmpty();
+    expect(deadlines.size).toBe(0);
+  });
+}
+
+test('a queued touch cannot overwrite a freshly cached translation', async () => {
+  const key = await seed();
+  await cache.getBatch(['hello']);
+  await cache.setBatch(['hello'], ['new translation']);
+  flushTimers();
+  await new Promise(resolve => setImmediate(resolve));
+  expect(store[key].v).toBe('new translation');
+});
+
+test('a queued touch cannot resurrect a translation removed by quota eviction', async () => {
+  const key = await seed();
+  await cache.getBatch(['hello']);
+  let fail = true;
+  hooks.set = async items => {
+    if (fail && Object.keys(items).some(k => k.startsWith('tc_') && k !== key)) {
+      fail = false;
+      throw new Error('QUOTA_BYTES');
+    }
+  };
+  await cache.setBatch(['other'], ['fresh']);
+  expect(key in store).toBe(false);
+  flushTimers();
+  await new Promise(resolve => setImmediate(resolve));
+  expect(key in store).toBe(false);
+  expect(await cache.getBatch(['other'])).toEqual(['fresh']);
+});
+
+test('an in-flight glossary touch cannot overwrite the next glossary value', async () => {
+  const entered = deferred(), release = deferred();
+  store.gloss_example = { v: [{ source: 'hello', target: 'old' }], t: 1 };
+  hooks.set = async items => {
+    if (items.gloss_example?.v?.[0]?.target === 'old') {
+      entered.resolve();
+      await release.promise;
+    }
+  };
+  await cache.getGlossary('example');
+  await entered.promise;
+  const next = cache.setGlossary('example', [{ source: 'hello', target: 'new' }]);
+  await new Promise(resolve => setImmediate(resolve));
+  release.resolve();
+  await next;
+  await new Promise(resolve => setImmediate(resolve));
+  expect(store.gloss_example.v).toEqual([{ source: 'hello', target: 'new' }]);
 });
