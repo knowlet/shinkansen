@@ -21,9 +21,13 @@ async function refreshUsageInfo() {
   }
 }
 
+let cacheInfoRequest = 0;
 async function refreshCacheInfo() {
+  const request = ++cacheInfoRequest;
+  $('cache-info').textContent = '快取：讀取中…';
   try {
     const resp = await browser.runtime.sendMessage({ type: 'CACHE_STATS' });
+    if (request !== cacheInfoRequest) return;
     if (resp?.ok) {
       $('cache-info').textContent =
         `快取：${resp.count} 段 / ${formatBytes(resp.bytes)}`;
@@ -31,7 +35,7 @@ async function refreshCacheInfo() {
       $('cache-info').textContent = '快取：讀取失敗';
     }
   } catch {
-    $('cache-info').textContent = '快取：無法讀取';
+    if (request === cacheInfoRequest) $('cache-info').textContent = '快取：無法讀取';
   }
 }
 
@@ -118,7 +122,8 @@ async function init() {
     }
   } catch { /* 非 YouTube 頁面，保持 hidden */ }
 
-  if (!apiKey) {
+  // 初始化較慢時，不要覆蓋使用者已觸發的操作狀態。
+  if (!apiKey && statusEl.textContent === '狀態：就緒') {
     statusEl.textContent = '狀態：⚠ 尚未設定 API Key';
     statusEl.style.color = '#ff3b30';
   }
@@ -208,15 +213,29 @@ $('edit-btn').addEventListener('click', async () => {
 });
 
 $('clear-cache-btn').addEventListener('click', async () => {
-  if (!confirm('確定要清除所有翻譯快取嗎？清除後下次翻譯會重新呼叫 Gemini。')) return;
-  const resp = await browser.runtime.sendMessage({ type: 'CLEAR_CACHE' });
-  if (resp?.ok) {
-    statusEl.textContent = `狀態：已清除 ${resp.removed} 筆快取`;
-    statusEl.style.color = '#34c759';
-    refreshCacheInfo();
-  } else {
-    statusEl.textContent = '狀態：清除失敗 — ' + (resp?.error || '未知錯誤');
+  const btn = $('clear-cache-btn');
+  if (btn.disabled || !confirm('確定要清除所有翻譯快取嗎？清除後下次翻譯會重新呼叫 Gemini。')) return;
+  btn.disabled = true;
+  statusEl.textContent = '狀態：正在清除快取…';
+  statusEl.style.color = '#86868b';
+  try {
+    const resp = await browser.runtime.sendMessage({ type: 'CLEAR_CACHE' });
+    if (resp?.ok === true && Number.isSafeInteger(resp.removed) && resp.removed >= 0) {
+      statusEl.textContent = `狀態：已清除 ${resp.removed} 筆快取`;
+      statusEl.style.color = '#34c759';
+    } else if (resp?.ok === false) {
+      statusEl.textContent = '狀態：清除失敗 — ' + (resp?.error || '未知錯誤');
+      statusEl.style.color = '#ff3b30';
+    } else {
+      throw new Error('Invalid CLEAR_CACHE acknowledgement');
+    }
+  } catch {
+    statusEl.textContent = '狀態：無法確認清除結果，請查看快取狀態';
     statusEl.style.color = '#ff3b30';
+  } finally {
+    btn.disabled = false;
+    // 即使清除回報失敗，也重新讀取實際的快取狀態。
+    refreshCacheInfo();
   }
 });
 
